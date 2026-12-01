@@ -1,0 +1,36 @@
+[package]
+name = "dice"
+version = "0.1.0"
+description = "DICE — Desktop Intelligent Companion Engine (native iced shell)"
+edition = "2021"
+
+[lib]
+name = "dice"
+path = "src/lib.rs"
+
+[[bin]]
+name = "dice"
+path = "src/main.rs"
+
+[dependencies]
+iced = { version = "0.14", features = ["tokio", "canvas", "advanced"] }
+global-hotkey = "0.10"
+tokio = { version = "1", features = ["rt-multi-thread", "macros", "sync", "time"] }
+tokio-tungstenite = "0.30"
+futures = "0.3"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+uuid = { version = "1", features = ["v4"] }
+ureq = { version = "3", features = ["json"] }
+ctrlc = { version = "3.5.3", features = ["termination"] }
+rodio = { version = "0.23", default-features = false, features = ["playback", "recording", "mp3", "wav"] }
+sysinfo = { version = "0.40", default-features = false, features = ["system"] }
+
+[target.'cfg(target_os = "macos")'.dependencies]
+objc2 = "0.6"
+objc2-app-kit = { version = "0.3", features = ["NSApplication", "NSRunningApplication", "NSScreen", "NSView", "NSWindow", "NSResponder", "objc2-core-foundation"] }
+objc2-foundation = { version = "0.3", features = ["NSArray", "NSGeometry"] }
+
+[target.'cfg(target_os = "windows")'.dependencies]
+window-vibrancy = "0.8"
+windows-sys = { version = "0.59", features = ["Win32_Foundation", "Win32_UI_WindowsAndMessaging", "Win32_UI_HiDpi"] }
