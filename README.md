@@ -47,12 +47,6 @@ Hackathon teams move fast, which often results in inconsistent Git commit histor
 - `backend/research/models.py`
 
 **ML Frameworks:** FastAPI, Pydantic, React, Starlette, Uvicorn, Vite
-
-**DICE Research Workflow:**
-DICE uses a human-in-the-loop (HITL) sequential source-review workflow rather than autonomous end-to-end synthesis:
-- The research agent discovers and queues sources for step-by-step user review (`next_source`, `skip_source`, `save_highlight`, `add_note`).
-- Automated synthesis is disabled by default (`enable_synthesis=False`).
-- The Gatekeeper (`backend/app/agents/gatekeeper/agent.py`) performs structural and grounding validation on the session's collected sources, highlights, and notes.
 <!-- whackiest:section:model-architecture:end -->
 
 <!-- whackiest:section:datasets:start -->
@@ -78,7 +72,7 @@ npm test
 
 | Layer | Technologies |
 | --- | --- |
-| **Languages** | Python (96 files), TypeScript (44 files), Rust (9 files), YAML (6 files), CSS (4 files) |
+| **Languages** | Python (97 files), TypeScript (45 files), Rust (9 files), YAML (6 files), CSS (4 files) |
 | **Frameworks** | FastAPI, Pydantic, React, Starlette, Uvicorn, Vite |
 | **Libraries** | pytest |
 | **Tooling & CI** | GitHub Actions, pre-commit, Git Hooks |
@@ -187,9 +181,9 @@ DICE-FINAL/
 
 Recent changes classified with wHACKiest commit prefixes:
 
-- **`whack`**: implement free-tier Render, Supabase, and Playwright sidecar deployment architecture; add free-tier Google AI Studio Gemini provider; add saved research sessions list with read-only reopen
-- **`scribble`**: update personalized README [skip ci]; update personalized README [skip ci]
-- **`unbreak`**: resolve merge conflicts with origin/main in voice recorder and orb hook; reject invalid job/agent transitions before mutating state and fix lost stop during source open; pin every research browser connection through a validating egress proxy
+- **`scribble`**: update personalized README [skip ci]; update personalized README [skip ci]; update personalized README [skip ci]
+- **`whack`**: implement free-tier Render, Supabase, and Playwright sidecar deployment architecture; add free-tier Google AI Studio Gemini provider
+- **`unbreak`**: resolve merge conflicts with origin/main in voice recorder and orb hook
 - **`checkpoint`**: align Gemini provider test model with gemini-3.8-flash
 - **`tune`**: default Gemini provider to gemini-flash-lite-latest for free tier; reduce voice listening startup latency with warm mic stream
 <!-- whackiest:section:recent-activity:end -->
