@@ -324,7 +324,15 @@ export function Sidebar() {
 
           {research.state === 'completed' && (
             <div className="dice-completion-banner" role="status">
-              <span className="dice-completion-title">All sources reviewed</span>
+              <div className="dice-completion-statuses">
+                <span className="dice-completion-title">Research: Completed</span>
+                <span
+                  className={`dice-policy-badge dice-policy-badge--${research.validationStatus}`}
+                  title={research.validationNotes || undefined}
+                >
+                  Validation: {research.validationStatus === 'passed' ? 'Passed' : research.validationStatus === 'failed' ? 'Failed' : research.validationStatus}
+                </span>
+              </div>
               <span className="dice-completion-summary">
                 {research.sources.filter((s) => s.status === 'reviewed').length} reviewed ·{' '}
                 {research.sources.filter((s) => s.status === 'skipped').length} skipped ·{' '}
@@ -334,6 +342,17 @@ export function Sidebar() {
               {research.validationNotes && (
                 <span className="dice-completion-notes">{research.validationNotes}</span>
               )}
+              {research.validationStatus === 'failed' &&
+                research.validationIssues &&
+                research.validationIssues.length > 0 && (
+                  <ul className="dice-validation-issues" aria-label="Validation issues">
+                    {research.validationIssues.map((issue, idx) => (
+                      <li key={idx} className="dice-validation-issue-item">
+                        {issue}
+                      </li>
+                    ))}
+                  </ul>
+                )}
               {research.sources.length > 0 && (
                 <ul className="dice-completion-sources">
                   {research.sources.map((src) => {

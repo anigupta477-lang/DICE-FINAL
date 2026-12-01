@@ -476,4 +476,63 @@ describe('deriveOrbVisualState & reduceDiceState', () => {
     state = reduceDiceState(state, { type: 'CLEAR_ACTION_ERROR' });
     expect(state.research.actionError).toBeNull();
   });
+
+  it('keeps research completed distinct from failed validationStatus and validationIssues', () => {
+    let state = createInitialDiceState();
+    state = reduceDiceState(state, {
+      type: 'LOCAL_SUBMIT_RESEARCH',
+      requestId: 'req-val',
+      query: 'Validation separation',
+    });
+
+    state = reduceDiceState(state, {
+      type: 'BACKEND_EVENT',
+      event: {
+        type: 'research.completed',
+        payload: {
+          requestId: 'req-val',
+          query: 'Validation separation',
+          sources: [],
+          highlights: [],
+          notes: [],
+          citations: [],
+          validationStatus: 'failed',
+          validationNotes: 'Missing grounded evidence.',
+          validationIssues: ['Duplicate source ID: src-1'],
+          passed: false,
+          timestamp: '2026-12-01T12:01:00Z',
+        },
+      },
+    });
+    expect(state.research.state).toBe('completed');
+    expect(state.research.validationPassed).toBe(false);
+    expect(state.research.validationStatus).toBe('failed');
+    expect(state.research.validationIssues).toEqual(['Duplicate source ID: src-1']);
+
+    state = reduceDiceState(state, {
+      type: 'BACKEND_EVENT',
+      event: {
+        type: 'research.state',
+        payload: {
+          requestId: 'req-val',
+          query: 'Validation separation',
+          state: 'completed',
+          activeSourceId: null,
+          sources: [],
+          highlights: [],
+          notes: [],
+          citations: [],
+          validationStatus: 'failed',
+          validationNotes: 'Missing grounded evidence.',
+          validationIssues: ['Highlight hl-1 requestId mismatch'],
+          passed: false,
+          timestamp: '2026-12-01T12:02:00Z',
+        },
+      },
+    });
+    expect(state.research.state).toBe('completed');
+    expect(state.research.validationPassed).toBe(false);
+    expect(state.research.validationStatus).toBe('failed');
+    expect(state.research.validationIssues).toEqual(['Highlight hl-1 requestId mismatch']);
+  });
 });

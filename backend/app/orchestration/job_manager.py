@@ -40,6 +40,7 @@ def build_research_state_event(job: JobRecord) -> dict[str, Any]:
         citations=job.citations,
         validation_status=job.validation_status,
         validation_notes=job.validation_notes,
+        validation_issues=job.validation_issues,
         passed=job.validation_passed,
         error=job.error,
         timestamp=job.updated_at,

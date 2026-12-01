@@ -205,3 +205,63 @@ def test_gatekeeper_rejects_note_invalid_source_or_highlight() -> None:
     assert res.validation_status == "failed"
     assert res.passed is False
     assert len(res.issues) == 3
+
+
+def test_gatekeeper_rejects_duplicate_ids() -> None:
+    sources = _sample_sources() + [_sample_sources()[0]]
+    highlights = _sample_highlights() + [_sample_highlights()[0]]
+    notes = _sample_notes() + [_sample_notes()[0]]
+    citations = _sample_citations() + [_sample_citations()[0]]
+    res = validate_session(
+        request_id="req-1",
+        query="test query",
+        sources=sources,
+        highlights=highlights,
+        notes=notes,
+        citations=citations,
+    )
+    assert res.validation_status == "failed"
+    assert res.passed is False
+    assert any("Duplicate source ID" in i for i in res.issues)
+    assert any("Duplicate highlight ID" in i for i in res.issues)
+    assert any("Duplicate note ID" in i for i in res.issues)
+    assert any("Duplicate citation ID" in i for i in res.issues)
+
+
+def test_gatekeeper_rejects_mismatched_request_id() -> None:
+    bad_hl = _sample_highlights()[0].model_copy(update={"requestId": "req-other"})
+    bad_note = _sample_notes()[0].model_copy(update={"requestId": ""})
+    res = validate_session(
+        request_id="req-1",
+        query="test query",
+        sources=_sample_sources(),
+        highlights=[bad_hl],
+        notes=[bad_note],
+        citations=_sample_citations(),
+    )
+    assert res.validation_status == "failed"
+    assert res.passed is False
+    assert any("Highlight 'hl-1' requestId" in i for i in res.issues)
+    assert any("Note 'note-1' requestId" in i for i in res.issues)
+
+
+def test_gatekeeper_rejects_unsupported_citation_claim() -> None:
+    unsupported_cit = CitationItem(
+        id="cit-unsupported",
+        sourceId="src-1",
+        title="Overview Docs",
+        url="https://docs.example.org/overview",
+        domain="docs.example.org",
+        quote="Quantum entanglement enables faster-than-light database replication.",
+    )
+    res = validate_session(
+        request_id="req-1",
+        query="test query",
+        sources=_sample_sources(),
+        highlights=_sample_highlights(),
+        notes=_sample_notes(),
+        citations=[unsupported_cit],
+    )
+    assert res.validation_status == "failed"
+    assert res.passed is False
+    assert any("not supported by lexical evidence" in i for i in res.issues)

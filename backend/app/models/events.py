@@ -407,23 +407,28 @@ def make_research_completed(
     validation_status: Literal["passed", "failed"],
     validation_notes: str,
     passed: bool,
+    validation_issues: list[str] | None = None,
     timestamp: str | None = None,
 ) -> dict[str, Any]:
+    payload: dict[str, Any] = {
+        "requestId": request_id,
+        "researchStatus": "completed",
+        "query": query,
+        "sources": [s.model_dump(exclude_none=True) for s in sources],
+        "highlights": [h.model_dump(exclude_none=True) for h in highlights],
+        "notes": [n.model_dump(exclude_none=True) for n in notes],
+        "citations": [c.model_dump(exclude_none=True) for c in citations],
+        "validationStatus": validation_status,
+        "validationNotes": validation_notes,
+        "passed": passed,
+        "synthesisDisabled": True,
+        "timestamp": timestamp or utc_now_iso(),
+    }
+    if validation_issues:
+        payload["validationIssues"] = validation_issues
     return {
         "type": "research.completed",
-        "payload": {
-            "requestId": request_id,
-            "query": query,
-            "sources": [s.model_dump(exclude_none=True) for s in sources],
-            "highlights": [h.model_dump(exclude_none=True) for h in highlights],
-            "notes": [n.model_dump(exclude_none=True) for n in notes],
-            "citations": [c.model_dump(exclude_none=True) for c in citations],
-            "validationStatus": validation_status,
-            "validationNotes": validation_notes,
-            "passed": passed,
-            "synthesisDisabled": True,
-            "timestamp": timestamp or utc_now_iso(),
-        },
+        "payload": payload,
     }
 
 
@@ -468,6 +473,7 @@ def make_research_state(
     citations: list[CitationItem],
     validation_status: ValidationStatus,
     validation_notes: str | None = None,
+    validation_issues: list[str] | None = None,
     passed: bool | None = None,
     error: str | None = None,
     timestamp: str | None = None,
@@ -475,6 +481,7 @@ def make_research_state(
     payload: dict[str, Any] = {
         "requestId": request_id,
         "state": state,
+        "researchStatus": state,
         "query": query,
         "sources": [s.model_dump(exclude_none=True) for s in sources],
         "activeSourceId": active_source_id,
@@ -488,6 +495,8 @@ def make_research_state(
     }
     if validation_notes is not None:
         payload["validationNotes"] = validation_notes
+    if validation_issues:
+        payload["validationIssues"] = validation_issues
     if passed is not None:
         payload["passed"] = passed
     return {"type": "research.state", "payload": payload}

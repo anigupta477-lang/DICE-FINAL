@@ -1365,3 +1365,25 @@
     transform: none;
   }
 }
+
+.dice-completion-statuses {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+}
+
+.dice-validation-issues {
+  margin: 4px 0 0;
+  padding-left: 16px;
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  font-size: 11px;
+  line-height: 1.35;
+  color: var(--dice-ink-danger, #b42318);
+}
+
+.dice-validation-issue-item {
+  word-break: break-word;
+}

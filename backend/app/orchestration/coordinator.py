@@ -753,6 +753,7 @@ class ResearchCoordinator:
             validation_status=validation.validation_status,
             validation_notes=validation.validation_notes,
             passed=validation.passed,
+            validation_issues=validation.issues or None,
         )
         job.final_event = completed_ev
         job.updated_at = completed_ev["payload"]["timestamp"]

@@ -327,3 +327,57 @@ def test_early_review_commands_before_active_source_return_error_without_mutatin
             ws.send_json({"type": "next_source", "payload": {"requestId": "req-early-cmd"}})
             completed_msg = _recv_until(ws, "research.completed")[-1]
             assert completed_msg["payload"]["requestId"] == "req-early-cmd"
+
+
+def test_failed_validation_keeps_research_completed_and_exposes_issues(
+    tmp_path: Path, monkeypatch: Any
+) -> None:
+    from app.agents.gatekeeper.agent import GatekeeperAgent, SessionValidationResult
+
+    monkeypatch.setattr(
+        GatekeeperAgent,
+        "validate_session",
+        lambda self, **kwargs: SessionValidationResult(
+            validation_status="failed",
+            validation_notes="Validation detected integrity issues.",
+            issues=["Citation 'cit-1' quote is not supported by lexical evidence"],
+            passed=False,
+        ),
+    )
+    cfg = Settings(
+        _env_file=None,
+        dice_sessions_dir=str(tmp_path / "sessions"),
+        dice_logbook_path=str(tmp_path / "logs" / "logbook.jsonl"),
+        dice_synthesis_enabled=False,
+    )
+    engine = _FakeResearchEngine(_FakeInteractiveBrowser())
+    app = create_app(settings=cfg, research_engine=engine)
+    with TestClient(app) as client:
+        with client.websocket_connect("/ws/research") as ws:
+            ws.send_json(
+                {
+                    "type": "submit_research",
+                    "payload": {"requestId": "req-val-fail", "query": "Validation separation"},
+                }
+            )
+            _recv_until(ws, "source.active_changed")
+            ws.send_json({"type": "skip_source", "payload": {"requestId": "req-val-fail"}})
+            _recv_until(ws, "source.active_changed")
+            ws.send_json({"type": "skip_source", "payload": {"requestId": "req-val-fail"}})
+            _recv_until(ws, "source.active_changed")
+            ws.send_json({"type": "skip_source", "payload": {"requestId": "req-val-fail"}})
+            completed = _recv_until(ws, "research.completed")[-1]["payload"]
+            assert completed["passed"] is False
+            assert completed["validationStatus"] == "failed"
+            assert completed["validationIssues"] == [
+                "Citation 'cit-1' quote is not supported by lexical evidence"
+            ]
+
+            ws.send_json({"type": "request_state", "payload": {"requestId": "req-val-fail"}})
+            state_payload = _recv_until(ws, "research.state")[-1]["payload"]
+            assert state_payload["state"] == "completed"
+            assert state_payload["passed"] is False
+            assert state_payload["validationStatus"] == "failed"
+            assert state_payload["validationIssues"] == [
+                "Citation 'cit-1' quote is not supported by lexical evidence"
+            ]

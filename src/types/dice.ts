@@ -365,6 +365,7 @@ export type BackendEvent = (
       type: 'research.completed';
       payload: {
         requestId: string;
+        researchStatus?: ResearchState;
         query: string;
         sources: SourceItem[];
         highlights: HighlightItem[];
@@ -372,6 +373,7 @@ export type BackendEvent = (
         citations: CitationItem[];
         validationStatus: 'passed' | 'failed';
         validationNotes: string;
+        validationIssues?: string[];
         passed: boolean;
         synthesisDisabled: true;
         timestamp: string;
@@ -398,6 +400,7 @@ export type BackendEvent = (
       payload: {
         requestId: string;
         state: ResearchState;
+        researchStatus?: ResearchState;
         query: string;
         sources: SourceItem[];
         activeSourceId: string | null;
@@ -406,6 +409,7 @@ export type BackendEvent = (
         citations: CitationItem[];
         validationStatus: ValidationStatus;
         validationNotes?: string;
+        validationIssues?: string[];
         passed?: boolean;
         synthesisDisabled: true;
         error?: string | null;
@@ -762,6 +766,7 @@ function reduceBackendEvent(state: DiceAppState, event: BackendEvent): DiceAppSt
         citations,
         validationStatus: payload.validationStatus,
         validationNotes: payload.validationNotes,
+        validationIssues: payload.validationIssues ?? state.research.validationIssues,
         validationPassed: payload.passed,
         synthesisDisabled: true,
         errorMessage: payload.error ?? null,
@@ -993,6 +998,7 @@ function reduceBackendEvent(state: DiceAppState, event: BackendEvent): DiceAppSt
         citations,
         validationStatus,
         validationNotes,
+        validationIssues,
         passed,
         timestamp,
       } = event.payload;
@@ -1017,6 +1023,7 @@ function reduceBackendEvent(state: DiceAppState, event: BackendEvent): DiceAppSt
           citations: dedupeById(citations),
           validationStatus,
           validationNotes,
+          validationIssues: validationIssues ?? state.research.validationIssues,
           validationPassed: passed,
           synthesisDisabled: true,
           actionError: null,
