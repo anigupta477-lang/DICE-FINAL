@@ -19,6 +19,7 @@ from app.orchestration.job_manager import JobManager
 from app.orchestration.logbook import WorkflowLogbook
 from app.providers.bedrock import BedrockClient
 from app.providers.elevenlabs import ElevenLabsClient
+from app.providers.gemini import GeminiClient
 from app.providers.ollama import OllamaClient
 from app.storage.session_store import SessionStore
 
@@ -38,6 +39,8 @@ def create_app(
         llm_client = ollama_client
     elif cfg.dice_llm_provider == "bedrock":
         llm_client = BedrockClient(cfg)
+    elif cfg.dice_llm_provider == "gemini":
+        llm_client = GeminiClient(cfg)
     else:
         llm_client = OllamaClient(cfg)
 
