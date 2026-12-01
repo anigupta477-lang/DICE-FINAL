@@ -1,0 +1,62 @@
+"""Application configuration loaded from environment variables and .env."""
+
+from __future__ import annotations
+
+from functools import lru_cache
+from typing import Literal
+
+from pydantic import Field, field_validator
+from pydantic_settings import BaseSettings, SettingsConfigDict
+
+
+class Settings(BaseSettings):
+    """Runtime settings for the DICE FastAPI backend."""
+
+    model_config = SettingsConfigDict(
+        env_file=".env",
+        env_file_encoding="utf-8",
+        extra="ignore",
+    )
+
+    dice_host: str = "127.0.0.1"
+    dice_port: int = 8000
+    dice_max_sources: int = Field(default=6, ge=1, le=6)
+    dice_log_level: str = "INFO"
+    dice_research_engine_mode: Literal["real", "mock"] = "real"
+    dice_research_engine_module: str = "research_engine:run_research"
+
+    ollama_base_url: str = "http://127.0.0.1:11434"
+    ollama_model: str = ""
+    ollama_synthesis_model: str = ""
+    ollama_gatekeeper_model: str = ""
+    ollama_timeout_seconds: float = Field(default=90.0, gt=0)
+    ollama_health_timeout_seconds: float = Field(default=3.0, gt=0)
+    ollama_temperature: float = Field(default=0.2, ge=0.0, le=2.0)
+    ollama_max_retries: int = Field(default=1, ge=0, le=5)
+
+    @field_validator("dice_max_sources", mode="before")
+    @classmethod
+    def _clamp_max_sources(cls, value: int | str) -> int:
+        parsed = int(value)
+        return max(1, min(6, parsed))
+
+    @field_validator("ollama_base_url")
+    @classmethod
+    def _strip_trailing_slash(cls, value: str) -> str:
+        return value.rstrip("/")
+
+    @property
+    def effective_synthesis_model(self) -> str:
+        """Model used by the Synthesis Agent."""
+        return self.ollama_synthesis_model.strip() or self.ollama_model.strip()
+
+    @property
+    def effective_gatekeeper_model(self) -> str:
+        """Model used by the Gatekeeper Agent."""
+        return self.ollama_gatekeeper_model.strip() or self.ollama_model.strip()
+
+
+@lru_cache(maxsize=1)
+def get_settings() -> Settings:
+    """Return cached settings instance."""
+    return Settings()

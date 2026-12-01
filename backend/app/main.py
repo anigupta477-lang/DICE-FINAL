@@ -1,0 +1,81 @@
+"""FastAPI application factory and entrypoint for DICE backend."""
+
+from __future__ import annotations
+
+from contextlib import asynccontextmanager
+
+from fastapi import FastAPI
+from fastapi.middleware.cors import CORSMiddleware
+
+from app.adapters.research_engine import ResearchEngineAdapter, build_research_engine_adapter
+from app.agents.gatekeeper.agent import GatekeeperAgent
+from app.agents.synthesis.agent import SynthesisAgent
+from app.api.health import router as health_router
+from app.api.websocket import router as websocket_router
+from app.config import Settings, get_settings
+from app.logging_config import configure_logging
+from app.orchestration.coordinator import ResearchCoordinator
+from app.orchestration.job_manager import JobManager
+from app.providers.ollama import OllamaClient
+
+
+def create_app(
+    *,
+    settings: Settings | None = None,
+    ollama_client: OllamaClient | None = None,
+    research_engine: ResearchEngineAdapter | None = None,
+) -> FastAPI:
+    """Create and wire the DICE FastAPI application."""
+    cfg = settings or get_settings()
+    configure_logging(cfg.dice_log_level)
+
+    ollama = ollama_client or OllamaClient(cfg)
+    engine = research_engine or build_research_engine_adapter(cfg)
+    job_manager = JobManager()
+    synthesis_agent = SynthesisAgent(cfg, ollama)
+    gatekeeper_agent = GatekeeperAgent(cfg, ollama)
+    coordinator = ResearchCoordinator(
+        settings=cfg,
+        research_engine=engine,
+        synthesis_agent=synthesis_agent,
+        gatekeeper_agent=gatekeeper_agent,
+        broadcast=job_manager.broadcast,
+    )
+    job_manager.set_coordinator(coordinator)
+
+    @asynccontextmanager
+    async def lifespan(app: FastAPI):
+        yield
+        await job_manager.shutdown()
+        await ollama.close()
+
+    application = FastAPI(
+        title="DICE Backend",
+        version="0.1.0",
+        lifespan=lifespan,
+    )
+    application.add_middleware(
+        CORSMiddleware,
+        allow_origins=[
+            "http://localhost:1420",
+            "http://127.0.0.1:1420",
+            "tauri://localhost",
+            "http://tauri.localhost",
+        ],
+        allow_credentials=True,
+        allow_methods=["*"],
+        allow_headers=["*"],
+    )
+
+    application.state.settings = cfg
+    application.state.ollama_client = ollama
+    application.state.research_engine = engine
+    application.state.job_manager = job_manager
+
+    application.include_router(health_router)
+    application.include_router(websocket_router)
+
+    return application
+
+
+app = create_app()
