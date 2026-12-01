@@ -47,7 +47,7 @@ class ResearchEngineAdapter(Protocol):
 class HemantResearchEngineAdapter:
     """Dynamically loads and invokes Hemant's `run_research` entrypoint."""
 
-    def __init__(self, module_spec: str = "research_engine:run_research") -> None:
+    def __init__(self, module_spec: str = "research:run_research") -> None:
         self.module_spec = module_spec
 
     def _resolve_callable(self):
