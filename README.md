@@ -29,6 +29,8 @@ Hackathon teams move fast, which often results in inconsistent Git commit histor
 **Detected model definitions & artifacts:**
 
 - `SessionValidationResult` (`backend/app/agents/gatekeeper/agent.py`)
+- `SpeakRequest` (`backend/app/api/voice.py`)
+- `ExplainRequest` (`backend/app/api/voice.py`)
 - `SubmitResearchPayload` (`backend/app/models/events.py`)
 - `RequestIdPayload` (`backend/app/models/events.py`)
 - `SaveHighlightPayload` (`backend/app/models/events.py`)
@@ -38,8 +40,6 @@ Hackathon teams move fast, which often results in inconsistent Git commit histor
 - `SubmitResearchCommand` (`backend/app/models/events.py`)
 - `SaveHighlightCommand` (`backend/app/models/events.py`)
 - `AddNoteCommand` (`backend/app/models/events.py`)
-- `NextSourceCommand` (`backend/app/models/events.py`)
-- `SkipSourceCommand` (`backend/app/models/events.py`)
 
 **Training, inference & experimentation scripts:**
 
@@ -72,7 +72,7 @@ npm test
 
 | Layer | Technologies |
 | --- | --- |
-| **Languages** | Python (74 files), TypeScript (21 files), Rust (8 files), YAML (4 files), CSS (4 files) |
+| **Languages** | Python (83 files), TypeScript (40 files), Rust (8 files), YAML (4 files), CSS (4 files) |
 | **Frameworks** | FastAPI, Pydantic, React, Starlette, Vite |
 | **Libraries** | pytest |
 | **Tooling & CI** | GitHub Actions, pre-commit, Git Hooks |
@@ -153,18 +153,19 @@ DICE-FINAL/
 ├── src-tauri/
 │   ├── Cargo.lock
 │   ├── Cargo.toml
+│   ├── Entitlements.plist
+│   ├── Info.plist
 │   ├── build.rs
 │   ├── capabilities/
 │   ├── gen/
 │   ├── icons/
-│   ├── src/
-│   └── tauri.conf.json
+│   └── ... (2 more)
 ├── tests/
 │   ├── __init__.py
 │   ├── test_cli_and_integration.py
 │   ├── test_commit_classifier.py
 │   └── test_readme_generator.py
-├── whackiest/
+└── ...
 └── ...
 ```
 
@@ -176,10 +177,9 @@ DICE-FINAL/
 
 Recent changes classified with wHACKiest commit prefixes:
 
-- **`whack`**: add RAM monitor for app, backend and browser memory; transition DICE to human-in-the-loop research workspace; configure economic AWS Bedrock Nova Micro provider
-- **`unbreak`**: reject next/skip before a source is active; propagate structured research errors and align backend integration config
-- **`scribble`**: update personalized README [skip ci]; update personalized README [skip ci]; update personalized README [skip ci]
-- **`checkpoint`**: add connection, IPC, requestId, and workflow integration tests
+- **`unbreak`**: reject invalid job/agent transitions before mutating state and fix lost stop during source open; pin every research browser connection through a validating egress proxy; make voice capture stop itself, survive races, and understand commands
+- **`whack`**: add saved research sessions list with read-only reopen; expand CI to test DICE frontend, backend, research engine and Tauri; add real audio level meter for speaking Orb and distinct review state
+- **`scribble`**: update personalized README [skip ci]; update personalized README [skip ci]
 <!-- whackiest:section:recent-activity:end -->
 
 ## Development

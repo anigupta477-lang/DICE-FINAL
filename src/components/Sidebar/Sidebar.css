@@ -299,9 +299,10 @@
   font-size: 10.5px;
   line-height: 1.3;
   color: var(--dice-ink-secondary);
-  white-space: nowrap;
+  display: -webkit-box;
+  -webkit-box-orient: vertical;
+  -webkit-line-clamp: 4;
   overflow: hidden;
-  text-overflow: ellipsis;
 }
 
 .dice-voice-btn {
@@ -1258,4 +1259,109 @@
 .dice-action-btn--stop:not(:disabled) {
   color: var(--dice-accent-error);
   border-color: rgba(224, 109, 83, 0.25);
+}
+
+/* Saved sessions (read-only reopen) */
+.dice-saved-toggle,
+.dice-saved-item,
+.dice-saved-refresh,
+.dice-saved-back {
+  font: inherit;
+  color: inherit;
+  cursor: pointer;
+  transition: transform 160ms ease-out, opacity 160ms ease-out;
+}
+
+.dice-saved-toggle:active,
+.dice-saved-item:active,
+.dice-saved-refresh:active,
+.dice-saved-back:active {
+  transform: scale(0.97);
+  opacity: 0.85;
+}
+
+.dice-saved-toggle {
+  display: flex;
+  width: 100%;
+  align-items: center;
+  justify-content: space-between;
+  background: none;
+  border: 0;
+  padding: 0;
+}
+
+.dice-saved-body {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  margin-top: 6px;
+}
+
+.dice-saved-list {
+  list-style: none;
+  margin: 0;
+  padding: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  max-height: 160px;
+  overflow-y: auto;
+}
+
+.dice-saved-item {
+  display: flex;
+  width: 100%;
+  flex-direction: column;
+  gap: 2px;
+  text-align: left;
+  padding: 6px 8px;
+  border-radius: 10px;
+  background: var(--dice-surface-pure);
+  border: 1px solid var(--dice-border-subtle);
+}
+
+.dice-saved-item--open {
+  border-color: currentColor;
+}
+
+.dice-saved-item:disabled {
+  opacity: 0.6;
+  cursor: default;
+}
+
+.dice-saved-query {
+  font-size: 12px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.dice-saved-meta {
+  font-size: 10px;
+  opacity: 0.7;
+  margin: 0;
+}
+
+.dice-saved-refresh,
+.dice-saved-back {
+  font-size: 11px;
+  padding: 3px 8px;
+  border-radius: 8px;
+  background: var(--dice-surface-pure);
+  border: 1px solid var(--dice-border-subtle);
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .dice-saved-toggle,
+  .dice-saved-item,
+  .dice-saved-refresh,
+  .dice-saved-back {
+    transition: opacity 160ms ease-out;
+  }
+  .dice-saved-toggle:active,
+  .dice-saved-item:active,
+  .dice-saved-refresh:active,
+  .dice-saved-back:active {
+    transform: none;
+  }
 }

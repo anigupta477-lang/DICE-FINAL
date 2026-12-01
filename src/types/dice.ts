@@ -3,6 +3,7 @@ export type OrbVisualState =
   | 'listening'
   | 'processing'
   | 'working'
+  | 'review'
   | 'speaking'
   | 'completed'
   | 'error';
@@ -126,6 +127,41 @@ export interface ResearchProgressState {
   actionError: string | null;
   startedAt: string | null;
   updatedAt: string | null;
+}
+
+/** Summary row from GET /api/sessions (read-only saved research). */
+export interface SavedSessionSummary {
+  id: string;
+  query: string;
+  state: ResearchState;
+  createdAt: string;
+  updatedAt: string;
+  source: 'text' | 'voice';
+  sourceCount: number;
+  highlightCount: number;
+  noteCount: number;
+}
+
+/** Full saved session from GET /api/sessions/{id}. */
+export interface SavedSessionDetail {
+  id: string;
+  requestId: string;
+  query: string;
+  mode: 'text' | 'voice';
+  state: ResearchState;
+  createdAt: string;
+  updatedAt: string;
+  activeSourceId: string | null;
+  sources: SourceItem[];
+  highlights: HighlightItem[];
+  notes: NoteItem[];
+  citations: CitationItem[];
+  validationStatus: ValidationStatus;
+  validationNotes: string | null;
+  validationPassed: boolean | null;
+  validationIssues: string[];
+  synthesisDisabled: true;
+  error: string | null;
 }
 
 export interface ShortcutStatus {
@@ -520,7 +556,7 @@ export function deriveOrbVisualState(state: DiceAppState): OrbVisualState {
       return 'processing';
     case 'awaiting_review':
     case 'reviewing':
-      return 'working';
+      return 'review';
     case 'completed':
       return 'completed';
     case 'idle':

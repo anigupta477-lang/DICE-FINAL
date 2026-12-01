@@ -5,6 +5,7 @@ import { isTauriRuntime } from '../../services/desktop';
 import {
   ACTIVE_RESEARCH_STATES,
   type ConnectionStatus,
+  type ResearchProgressState,
   type ResearchState,
   type SourceStatus,
   type VoiceState,
@@ -12,6 +13,7 @@ import {
 import { ResearchInput } from '../ResearchInput/ResearchInput';
 import { ResearchProgress } from '../ResearchProgress/ResearchProgress';
 import { RamMonitor } from '../RamMonitor/RamMonitor';
+import { SavedSessionsPanel, SavedSessionView } from './SavedSessions';
 import { formatResearchMarkdown } from './exportMarkdown';
 import './Sidebar.css';
 
@@ -70,6 +72,8 @@ export function Sidebar() {
   const [copied, setCopied] = useState(false);
   const [noteText, setNoteText] = useState('');
   const [linkedHighlightId, setLinkedHighlightId] = useState('');
+  // Read-only reopened saved session; purely local, never touches the live research state.
+  const [viewed, setViewed] = useState<ResearchProgressState | null>(null);
 
   const { connectionStatus, connectionError, shortcutStatus, research, voice } = state;
   const connectionBadgeLabel =
@@ -90,11 +94,12 @@ export function Sidebar() {
     isConnected &&
     (research.state === 'awaiting_review' || research.state === 'reviewing');
 
+  const exportTarget = viewed ?? research;
   const hasResults =
-    research.sources.length > 0 ||
-    research.highlights.length > 0 ||
-    research.notes.length > 0 ||
-    research.citations.length > 0;
+    exportTarget.sources.length > 0 ||
+    exportTarget.highlights.length > 0 ||
+    exportTarget.notes.length > 0 ||
+    exportTarget.citations.length > 0;
 
   // Outside Tauri (browser preview), keep card visible since native window visibility events don't fire.
   const cardVisible = !isTauriRuntime() || isVisible;
@@ -117,7 +122,7 @@ export function Sidebar() {
 
   const handleCopyResults = async () => {
     if (!hasResults) return;
-    const text = formatResearchMarkdown(research);
+    const text = formatResearchMarkdown(exportTarget);
     if (!text) return;
 
     try {
@@ -131,14 +136,14 @@ export function Sidebar() {
 
   const handleExportResults = () => {
     if (!hasResults) return;
-    const markdown = formatResearchMarkdown(research);
+    const markdown = formatResearchMarkdown(exportTarget);
     if (!markdown) return;
 
     const blob = new Blob([markdown], { type: 'text/markdown;charset=utf-8' });
     const url = URL.createObjectURL(blob);
     const link = document.createElement('a');
     link.href = url;
-    link.download = `dice-research-${research.requestId ?? 'export'}.md`;
+    link.download = `dice-research-${exportTarget.requestId ?? 'export'}.md`;
     document.body.appendChild(link);
     link.click();
     link.remove();
@@ -241,7 +246,7 @@ export function Sidebar() {
             </p>
           )}
 
-          {voice.lastResponse && voiceState === 'speaking' && (
+          {voice.lastResponse && voiceState !== 'listening' && voiceState !== 'transcribing' && (
             <p className="dice-voice-response" title={voice.lastResponse}>
               {voice.lastResponse}
             </p>
@@ -266,6 +271,19 @@ export function Sidebar() {
           )}
         </section>
 
+        <SavedSessionsPanel
+          onOpen={(r) => setViewed(r)}
+          openId={viewed?.requestId ?? null}
+        />
+
+        {viewed && (
+          <div className="dice-workspace-scroll">
+            <SavedSessionView research={viewed} onBack={() => setViewed(null)} />
+          </div>
+        )}
+
+        {!viewed && (
+          <>
         {/* 4. Active query & V1 status badges */}
         <section className="dice-section" aria-label="Active task">
           <div className="dice-section-header">
@@ -562,6 +580,8 @@ export function Sidebar() {
 
           <RamMonitor visible={cardVisible} />
         </div>
+          </>
+        )}
 
         {/* 7. Actions */}
         <footer className="dice-actions-footer" aria-label="Research actions">

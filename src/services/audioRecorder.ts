@@ -1,3 +1,11 @@
+import {
+  createWebAudioLevelMeter,
+  SilenceDetector,
+  type LevelMeter,
+  type SilenceDetectorOptions,
+  type SilenceVerdict,
+} from './silenceDetector';
+
 export class AudioRecorderError extends Error {
   public readonly code: string;
 
@@ -33,12 +41,27 @@ export interface AudioRecorderOptions {
   createMediaRecorder?: (stream: MediaStreamLike, mimeType?: string) => MediaRecorderLike;
   isTypeSupported?: (mimeType: string) => boolean;
   keepWarmMs?: number;
+  createLevelMeter?: (stream: MediaStreamLike) => LevelMeter | null;
+  silence?: Partial<SilenceDetectorOptions>;
+  /** How long to wait for the microphone (including a permission prompt) to open. */
+  startTimeoutMs?: number;
+}
+
+export type AutoStopReason = SilenceVerdict | 'recorder_stopped';
+
+export interface RecorderStartOptions {
+  /** Called once when the recording should end on its own. The caller then calls stop(). */
+  onAutoStop?: (reason: AutoStopReason) => void;
 }
 
 export interface RecordedAudio {
   blob: Blob;
   mimeType: string;
 }
+
+const LEVEL_POLL_MS = 50;
+const DEFAULT_START_TIMEOUT_MS = 20000;
+const STOP_TIMEOUT_MS = 3000;
 
 const PREFERRED_MIME_TYPES = [
   'audio/webm;codecs=opus',
@@ -54,6 +77,30 @@ function defaultIsTypeSupported(mimeType: string): boolean {
   return MediaRecorder.isTypeSupported(mimeType);
 }
 
+function stopTracks(stream: MediaStreamLike | null): void {
+  stream?.getTracks().forEach((track) => track.stop());
+}
+
+function toAccessError(err: unknown): AudioRecorderError {
+  if (err instanceof AudioRecorderError) {
+    return err;
+  }
+  const name = err instanceof Error ? err.name : '';
+  if (name === 'NotAllowedError' || name === 'PermissionDeniedError' || name === 'SecurityError') {
+    return new AudioRecorderError(
+      'MIC_PERMISSION_DENIED',
+      'Microphone access is blocked. Enable it for DICE in System Settings > Privacy & Security > Microphone, then try again.',
+    );
+  }
+  if (name === 'NotFoundError' || name === 'DevicesNotFoundError') {
+    return new AudioRecorderError('MIC_NOT_FOUND', 'No microphone device was found.');
+  }
+  return new AudioRecorderError(
+    'MIC_ACCESS_FAILED',
+    err instanceof Error ? err.message : 'Failed to access microphone.',
+  );
+}
+
 /**
  * Ephemeral in-memory microphone recorder. Never persists audio to disk.
  */
@@ -65,7 +112,13 @@ export class AudioRecorder {
   ) => MediaRecorderLike;
   private readonly isTypeSupportedFn: (mimeType: string) => boolean;
   private readonly keepWarmMs: number;
+  private readonly createLevelMeterFn: (stream: MediaStreamLike) => LevelMeter | null;
+  private readonly silenceOptions: Partial<SilenceDetectorOptions>;
+  private readonly startTimeoutMs: number;
 
+  private generation = 0;
+  private pendingStart: Promise<void> | null = null;
+  private stopMonitor: (() => void) | null = null;
   private stream: MediaStreamLike | null = null;
   private recorder: MediaRecorderLike | null = null;
   private chunks: Blob[] = [];
@@ -102,6 +155,9 @@ export class AudioRecorder {
       });
 
     this.isTypeSupportedFn = options.isTypeSupported ?? defaultIsTypeSupported;
+    this.createLevelMeterFn = options.createLevelMeter ?? createWebAudioLevelMeter;
+    this.silenceOptions = options.silence ?? {};
+    this.startTimeoutMs = options.startTimeoutMs ?? DEFAULT_START_TIMEOUT_MS;
   }
 
   isRecording(): boolean {
@@ -160,33 +216,9 @@ export class AudioRecorder {
     const promise = (async () => {
       this.releaseStream();
       try {
-        const stream = await this.getUserMediaFn({
-          audio: {
-            echoCancellation: false,
-            noiseSuppression: true,
-            autoGainControl: true,
-          },
-        });
+        const stream = await this.requestStream();
         this.stream = stream;
         return stream;
-      } catch (err) {
-        if (err instanceof AudioRecorderError) {
-          throw err;
-        }
-        const name = err instanceof Error ? err.name : '';
-        if (name === 'NotAllowedError' || name === 'PermissionDeniedError') {
-          throw new AudioRecorderError(
-            'MIC_PERMISSION_DENIED',
-            'Microphone permission was denied. Allow microphone access and try again.',
-          );
-        }
-        if (name === 'NotFoundError' || name === 'DevicesNotFoundError') {
-          throw new AudioRecorderError('MIC_NOT_FOUND', 'No microphone device was found.');
-        }
-        throw new AudioRecorderError(
-          'MIC_ACCESS_FAILED',
-          err instanceof Error ? err.message : 'Failed to access microphone.',
-        );
       } finally {
         this.streamPromise = null;
       }
@@ -213,84 +245,82 @@ export class AudioRecorder {
     }
   }
 
-  async start(): Promise<void> {
+  /** Open the microphone and record. Resolves without recording if cancel() ran meanwhile. */
+  start(options: RecorderStartOptions = {}): Promise<void> {
     if (this.isRecording()) {
-      return;
+      return Promise.resolve();
+    }
+    if (this.pendingStart) {
+      return this.pendingStart;
     }
 
+    this.clearMonitor();
+    this.recorder = null;
     this.chunks = [];
-    const stream = await this.acquireStream();
-
-    const selectedMime = PREFERRED_MIME_TYPES.find((type) => this.isTypeSupportedFn(type));
-    try {
-      const recorder = this.createMediaRecorderFn(stream, selectedMime);
-      this.stream = stream;
-      this.recorder = recorder;
-      this.activeMimeType = (recorder.mimeType || selectedMime || 'audio/webm').split(';')[0];
-
-      recorder.ondataavailable = (event) => {
-        if (event.data && event.data.size > 0) {
-          this.chunks.push(event.data);
-        }
-      };
-
-      recorder.start(50);
-    } catch (err) {
-      this.releaseStream();
-      this.recorder = null;
-      if (err instanceof AudioRecorderError) {
-        throw err;
+    const pending = this.open(++this.generation, options).finally(() => {
+      if (this.pendingStart === pending) {
+        this.pendingStart = null;
       }
-      throw new AudioRecorderError(
-        'RECORDER_FAILED',
-        err instanceof Error ? err.message : 'Failed to start microphone recording.',
-      );
-    }
+    });
+    this.pendingStart = pending;
+    return pending;
   }
 
   async stop(): Promise<RecordedAudio> {
     const recorder = this.recorder;
     if (!recorder) {
-      this.releaseStream();
+      this.cancel();
       throw new AudioRecorderError('NOT_RECORDING', 'No active microphone recording.');
     }
 
-    if (recorder.state !== 'recording') {
-      const mimeType = this.activeMimeType;
-      const blob = new Blob(this.chunks, { type: mimeType });
-      this.cleanup();
-      return { blob, mimeType };
+    // Detach this recording so a new one can start while this one is still flushing.
+    const stream = this.stream;
+    const chunks = this.chunks;
+    const fallbackMimeType = this.activeMimeType;
+    this.clearMonitor();
+    if (this.keepWarmMs <= 0) {
+      this.stream = null;
     }
+    this.recorder = null;
+    this.chunks = [];
 
     return new Promise<RecordedAudio>((resolve, reject) => {
       let settled = false;
-      const finish = () => {
+      let timer: ReturnType<typeof setTimeout> | undefined;
+      const settle = (error?: AudioRecorderError) => {
         if (settled) return;
         settled = true;
-        const mimeType = (recorder.mimeType || this.activeMimeType || 'audio/webm').split(';')[0];
-        const blob = new Blob(this.chunks, { type: mimeType });
-        this.cleanup();
-        if (blob.size === 0) {
-          reject(new AudioRecorderError('EMPTY_AUDIO', 'No audio was captured.'));
-          return;
+        clearTimeout(timer);
+        if (this.keepWarmMs > 0 && stream && this.stream === stream) {
+          this.scheduleWarmRelease();
+        } else {
+          stopTracks(stream);
         }
-        resolve({ blob, mimeType });
+        const mimeType = (recorder.mimeType || fallbackMimeType).split(';')[0];
+        const blob = new Blob(chunks, { type: mimeType });
+        if (error) {
+          reject(error);
+        } else if (blob.size === 0) {
+          reject(new AudioRecorderError('EMPTY_AUDIO', 'No audio was captured.'));
+        } else {
+          resolve({ blob, mimeType });
+        }
       };
 
-      recorder.onstop = finish;
-      recorder.onerror = () => {
-        if (settled) return;
-        settled = true;
-        this.cleanup();
-        reject(new AudioRecorderError('RECORDER_FAILED', 'Microphone recording failed.'));
-      };
+      if (recorder.state !== 'recording') {
+        settle();
+        return;
+      }
+
+      recorder.onstop = () => settle();
+      recorder.onerror = () =>
+        settle(new AudioRecorderError('RECORDER_FAILED', 'Microphone recording failed.'));
+      timer = setTimeout(() => settle(), STOP_TIMEOUT_MS);
 
       try {
         recorder.stop();
       } catch (err) {
-        settled = true;
-        this.cleanup();
-        reject(
+        settle(
           new AudioRecorderError(
             'RECORDER_FAILED',
             err instanceof Error ? err.message : 'Failed to stop recording.',
@@ -301,7 +331,10 @@ export class AudioRecorder {
   }
 
   cancel(): void {
+    this.clearMonitor();
     this.clearWarmTimer();
+    this.generation += 1;
+    this.pendingStart = null;
     const recorder = this.recorder;
     if (recorder) {
       recorder.ondataavailable = null;
@@ -326,13 +359,127 @@ export class AudioRecorder {
 
   private releaseStream(): void {
     this.clearWarmTimer();
-    if (this.stream) {
-      this.stream.getTracks().forEach((track) => track.stop());
+    stopTracks(this.stream);
+    this.stream = null;
+  }
+
+  private async open(generation: number, options: RecorderStartOptions): Promise<void> {
+    let stream: MediaStreamLike;
+    try {
+      stream = await this.acquireStream();
+    } catch (err) {
+      if (generation !== this.generation) return;
+      throw toAccessError(err);
+    }
+
+    if (generation !== this.generation) {
+      stopTracks(stream);
+      return;
+    }
+
+    const selectedMime = PREFERRED_MIME_TYPES.find((type) => this.isTypeSupportedFn(type));
+    try {
+      const recorder = this.createMediaRecorderFn(stream, selectedMime);
+      const chunks: Blob[] = [];
+      this.stream = stream;
+      this.recorder = recorder;
+      this.chunks = chunks;
+      this.activeMimeType = (recorder.mimeType || selectedMime || 'audio/webm').split(';')[0];
+
+      recorder.ondataavailable = (event) => {
+        if (event.data && event.data.size > 0) {
+          chunks.push(event.data);
+        }
+      };
+
+      recorder.start(100);
+      if (options.onAutoStop) {
+        this.startMonitor(stream, recorder, options.onAutoStop);
+      }
+    } catch (err) {
+      stopTracks(stream);
       this.stream = null;
+      this.cleanup();
+      if (err instanceof AudioRecorderError) {
+        throw err;
+      }
+      throw new AudioRecorderError(
+        'RECORDER_FAILED',
+        err instanceof Error ? err.message : 'Failed to start microphone recording.',
+      );
     }
   }
 
+  /** getUserMedia with a deadline. A stream that arrives too late is released immediately. */
+  private requestStream(): Promise<MediaStreamLike> {
+    return new Promise((resolve, reject) => {
+      let timedOut = false;
+      const timer = setTimeout(() => {
+        timedOut = true;
+        reject(
+          new AudioRecorderError(
+            'MIC_START_TIMEOUT',
+            'The microphone did not start. If macOS asked for permission, allow it and try again.',
+          ),
+        );
+      }, this.startTimeoutMs);
+
+      this.getUserMediaFn({
+        audio: {
+          echoCancellation: true,
+          noiseSuppression: true,
+          autoGainControl: true,
+        },
+      }).then(
+        (stream) => {
+          clearTimeout(timer);
+          if (timedOut) stopTracks(stream);
+          else resolve(stream);
+        },
+        (err) => {
+          clearTimeout(timer);
+          reject(err);
+        },
+      );
+    });
+  }
+
+  private startMonitor(
+    stream: MediaStreamLike,
+    recorder: MediaRecorderLike,
+    onAutoStop: (reason: AutoStopReason) => void,
+  ): void {
+    let meter: LevelMeter | null = null;
+    try {
+      meter = this.createLevelMeterFn(stream);
+    } catch {
+      // Without a meter the hard maximum duration and manual stop still apply.
+    }
+
+    const detector = new SilenceDetector(Date.now(), this.silenceOptions);
+    const timer = setInterval(() => {
+      const reason =
+        recorder.state !== 'recording'
+          ? 'recorder_stopped'
+          : detector.sample(meter ? meter.read() : null, Date.now());
+      if (!reason) return;
+      this.clearMonitor();
+      onAutoStop(reason);
+    }, LEVEL_POLL_MS);
+
+    this.stopMonitor = () => {
+      clearInterval(timer);
+      meter?.close();
+    };
+  }
+
+  private clearMonitor(): void {
+    this.stopMonitor?.();
+    this.stopMonitor = null;
+  }
+
   private cleanup(): void {
+    this.clearMonitor();
     this.recorder = null;
     this.chunks = [];
     if (this.keepWarmMs > 0 && this.hasLiveStream()) {

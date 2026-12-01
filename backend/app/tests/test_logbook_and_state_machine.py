@@ -5,12 +5,18 @@ from __future__ import annotations
 import asyncio
 from pathlib import Path
 
+import pytest
+
 from app.adapters.research_engine import MockResearchEngineAdapter
 from app.agents.gatekeeper.agent import GatekeeperAgent
 from app.config import Settings
 from app.models.jobs import JobRecord
 from app.orchestration.coordinator import ResearchCoordinator
-from app.orchestration.lifecycle import AgentStateMachine, JobWorkflowStateMachine
+from app.orchestration.lifecycle import (
+    AgentStateMachine,
+    InvalidTransitionError,
+    JobWorkflowStateMachine,
+)
 from app.orchestration.logbook import WorkflowLogbook
 from app.storage.session_store import SessionStore
 
@@ -63,11 +69,12 @@ def test_job_workflow_state_machine_tracks_valid_and_invalid_transitions(tmp_pat
     assert sm.transition("completed", reason="passed").valid is True
     assert sm.anomaly_count == 0
 
-    # Terminal -> active is invalid and recorded as an anomaly without crashing
-    invalid_rec = sm.transition("discovering", reason="Unexpected")
-    assert invalid_rec.valid is False
+    # Terminal -> active is rejected, recorded as an anomaly, and mutates nothing
+    with pytest.raises(InvalidTransitionError):
+        sm.transition("discovering", reason="Unexpected")
+    assert sm.state == "completed"
     assert sm.anomaly_count == 1
-    assert sm.summary()["transition_count"] == 5
+    assert sm.summary()["transition_count"] == 4
 
 
 def test_agent_state_machine_monitors_order_and_transitions(tmp_path: Path) -> None:

@@ -1,3 +1,5 @@
+import { AudioLevelMeter, type AudioLevelListener } from './audioLevelMeter';
+
 export interface AudioElementLike {
   src: string;
   onended: (() => void) | null;
@@ -11,6 +13,8 @@ export interface VoiceAudioPlayerOptions {
   createAudio?: (url: string) => AudioElementLike;
   createObjectURL?: (blob: Blob) => string;
   revokeObjectURL?: (url: string) => void;
+  /** Optional level meter; defaults to a Web Audio based one, null disables. */
+  levelMeter?: AudioLevelMeter | null;
 }
 
 export interface PlaybackResult {
@@ -27,17 +31,26 @@ export class VoiceAudioPlayer {
   private readonly createObjectURLFn: (blob: Blob) => string;
   private readonly revokeObjectURLFn: (url: string) => void;
 
+  private readonly levelMeter: AudioLevelMeter | null;
+
   private activeAudio: AudioElementLike | null = null;
   private activeUrl: string | null = null;
   private activeResolve: ((result: PlaybackResult) => void) | null = null;
 
   constructor(options: VoiceAudioPlayerOptions = {}) {
+    this.levelMeter =
+      options.levelMeter === undefined ? new AudioLevelMeter() : options.levelMeter;
     this.createAudioFn =
       options.createAudio ?? ((url) => new Audio(url) as unknown as AudioElementLike);
     this.createObjectURLFn =
       options.createObjectURL ?? ((blob) => URL.createObjectURL(blob));
     this.revokeObjectURLFn =
       options.revokeObjectURL ?? ((url) => URL.revokeObjectURL(url));
+  }
+
+  /** Subscribe to smoothed playback levels; receives null when metering ends. */
+  subscribeLevel(listener: AudioLevelListener): () => void {
+    return this.levelMeter ? this.levelMeter.subscribe(listener) : () => undefined;
   }
 
   isPlaying(): boolean {
@@ -69,6 +82,7 @@ export class VoiceAudioPlayer {
         }
         audio.onended = null;
         audio.onerror = null;
+        this.levelMeter?.stop();
         if (this.activeUrl === url) {
           this.activeUrl = null;
         }
@@ -92,6 +106,7 @@ export class VoiceAudioPlayer {
       };
 
       try {
+        this.levelMeter?.start(audio);
         const playPromise = audio.play();
         if (playPromise && typeof playPromise.catch === 'function') {
           playPromise.catch((err) => {
@@ -117,6 +132,8 @@ export class VoiceAudioPlayer {
     const resolve = this.activeResolve;
     this.activeAudio = null;
     this.activeResolve = null;
+
+    this.levelMeter?.stop();
 
     if (audio) {
       audio.onended = null;
