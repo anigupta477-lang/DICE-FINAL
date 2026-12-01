@@ -1,6 +1,10 @@
 import { useCallback, useEffect, useReducer, useRef } from 'react';
 import { VoiceAudioPlayer } from '../services/audioPlayer';
-import { AudioRecorder, AudioRecorderError } from '../services/audioRecorder';
+import {
+  AudioRecorder,
+  AudioRecorderError,
+  type AutoStopReason,
+} from '../services/audioRecorder';
 import {
   broadcastState,
   dispatchResearchCommand,
@@ -14,12 +18,17 @@ import {
   onStateSyncRequest,
   onVoiceHotkey,
   onVoiceToggle,
+  openSidebarNearOrb,
   requestStateSync,
   updateVoiceShortcut,
   type ResearchCommandMessage,
 } from '../services/desktop';
 import { ResearchClient } from '../services/researchClient';
-import { parseVoiceCommand } from '../services/voiceCommands';
+import {
+  buildExplainFallback,
+  parseVoiceCommand,
+  type ParsedVoiceCommand,
+} from '../services/voiceCommands';
 import {
   deriveHttpUrlFromWs,
   VoiceClient,
@@ -46,6 +55,8 @@ export interface UseOrbStateOptions {
   audioRecorderFactory?: () => AudioRecorder;
   audioPlayerFactory?: () => VoiceAudioPlayer;
 }
+
+type CapturePhase = 'idle' | 'starting' | 'recording' | 'processing';
 
 export interface UseOrbStateResult {
   state: DiceAppState;
@@ -92,6 +103,11 @@ export function useOrbState(options: UseOrbStateOptions = {}): UseOrbStateResult
   const ttsAbortRef = useRef<AbortController | null>(null);
   const speechGenRef = useRef(0);
   const voiceRequestIdsRef = useRef<Set<string>>(new Set());
+  // Each capture gets a session number; async work from an older session is ignored.
+  const voiceSessionRef = useRef(0);
+  const capturePhaseRef = useRef<CapturePhase>('idle');
+  const voiceAbortRef = useRef<AbortController | null>(null);
+  const interruptedSpeechRef = useRef(false);
 
   if (role === 'orb') {
     if (!clientRef.current) {
@@ -184,6 +200,10 @@ export function useOrbState(options: UseOrbStateOptions = {}): UseOrbStateResult
     async (text: string) => {
       const cleaned = text.trim();
       if (!cleaned || role !== 'orb' || !voiceClientRef.current || !audioPlayerRef.current) {
+        return;
+      }
+      // Never talk over the user or replace the state of a capture in progress.
+      if (capturePhaseRef.current !== 'idle') {
         return;
       }
 
@@ -279,34 +299,101 @@ export function useOrbState(options: UseOrbStateOptions = {}): UseOrbStateResult
     [role, speakText],
   );
 
-  const startVoiceCapture = useCallback(async () => {
-    if (role !== 'orb' || !audioRecorderRef.current) return;
-    if (audioRecorderRef.current.isRecording()) return;
+  const setVoiceState = useCallback(
+    (voiceState: VoiceState) => {
+      dispatchAndSync({ type: 'SET_VOICE_STATE', voiceState, timestamp: new Date().toISOString() });
+    },
+    [dispatchAndSync],
+  );
 
-    stopSpeakingInternal();
-    try {
-      await audioRecorderRef.current.start();
-      dispatchAndSync({
-        type: 'SET_VOICE_STATE',
-        voiceState: 'listening',
-        timestamp: new Date().toISOString(),
-      });
-    } catch (err) {
-      const code = err instanceof AudioRecorderError ? err.code : 'MIC_ACCESS_FAILED';
-      const message = err instanceof Error ? err.message : 'Failed to start microphone.';
+  const showVoiceError = useCallback(
+    (err: unknown, fallbackMessage: string) => {
+      const code =
+        err instanceof VoiceClientError || err instanceof AudioRecorderError
+          ? err.code
+          : 'VOICE_ERROR';
       dispatchAndSync({
         type: 'SET_VOICE_ERROR',
         code,
-        message,
+        message: err instanceof Error ? err.message : fallbackMessage,
         timestamp: new Date().toISOString(),
       });
+    },
+    [dispatchAndSync],
+  );
+
+  /** Show a quiet notice for a capture that produced nothing to act on. */
+  const showVoiceNotice = useCallback(
+    (response: string) => {
+      dispatchAndSync({ type: 'SET_VOICE_RESPONSE', response });
+      setVoiceState('idle');
+    },
+    [dispatchAndSync, setVoiceState],
+  );
+
+  const cancelVoiceSession = useCallback(() => {
+    voiceSessionRef.current += 1;
+    capturePhaseRef.current = 'idle';
+    voiceAbortRef.current?.abort();
+    voiceAbortRef.current = null;
+    audioRecorderRef.current?.cancel();
+  }, []);
+
+  const finishVoiceCaptureRef = useRef<(reason?: AutoStopReason) => Promise<void>>(async () => {});
+
+  const startVoiceCapture = useCallback(async () => {
+    const recorder = audioRecorderRef.current;
+    if (role !== 'orb' || !recorder) return;
+    if (capturePhaseRef.current === 'starting' || capturePhaseRef.current === 'recording') return;
+
+    cancelVoiceSession();
+    const session = voiceSessionRef.current;
+    capturePhaseRef.current = 'starting';
+    interruptedSpeechRef.current = stateRef.current.voice.state === 'speaking';
+    stopSpeakingInternal();
+    dispatchAndSync({ type: 'SET_VOICE_TRANSCRIPT', transcript: '', lastCommand: null });
+    dispatchAndSync({ type: 'SET_VOICE_RESPONSE', response: '' });
+    setVoiceState('listening');
+
+    try {
+      await recorder.start({
+        onAutoStop: (reason) => {
+          if (voiceSessionRef.current === session) {
+            void finishVoiceCaptureRef.current(reason);
+          }
+        },
+      });
+      if (voiceSessionRef.current === session) {
+        capturePhaseRef.current = 'recording';
+      }
+    } catch (err) {
+      if (voiceSessionRef.current !== session) return;
+      capturePhaseRef.current = 'idle';
+      showVoiceError(err, 'Failed to start microphone.');
+      if (err instanceof AudioRecorderError && err.code === 'MIC_PERMISSION_DENIED') {
+        // The Orb has no room for text, so bring up the sidebar to show the instructions.
+        void openSidebarNearOrb().catch(() => {});
+      }
     }
-  }, [dispatchAndSync, role, stopSpeakingInternal]);
+  }, [
+    cancelVoiceSession,
+    dispatchAndSync,
+    role,
+    setVoiceState,
+    showVoiceError,
+    stopSpeakingInternal,
+  ]);
 
   const startVoiceCaptureRef = useRef(startVoiceCapture);
   startVoiceCaptureRef.current = startVoiceCapture;
 
-  const finishVoiceCaptureRef = useRef<() => Promise<void>>(async () => {});
+  const toggleVoiceCapture = useCallback(() => {
+    if (capturePhaseRef.current === 'starting' || capturePhaseRef.current === 'recording') {
+      void finishVoiceCaptureRef.current();
+    } else {
+      void startVoiceCaptureRef.current();
+    }
+  }, []);
 
   useEffect(() => {
     let active = true;
@@ -346,11 +433,7 @@ export function useOrbState(options: UseOrbStateOptions = {}): UseOrbStateResult
     if (role === 'orb') {
       void onVoiceToggle(() => {
         if (active) {
-          if (audioRecorderRef.current?.isRecording() || stateRef.current.voice.state === 'listening') {
-            void finishVoiceCaptureRef.current();
-          } else {
-            void startVoiceCaptureRef.current();
-          }
+          toggleVoiceCapture();
         }
       }).then((unlisten) => {
         if (active) unlisteners.push(unlisten);
@@ -413,11 +496,7 @@ export function useOrbState(options: UseOrbStateOptions = {}): UseOrbStateResult
             void broadcastState(stateRef.current);
             break;
           case 'voice_toggle':
-            if (audioRecorderRef.current?.isRecording() || stateRef.current.voice.state === 'listening') {
-              void finishVoiceCaptureRef.current();
-            } else {
-              void startVoiceCaptureRef.current();
-            }
+            toggleVoiceCapture();
             break;
           case 'voice_stop_speaking':
             stopSpeakingInternal();
@@ -508,14 +587,22 @@ export function useOrbState(options: UseOrbStateOptions = {}): UseOrbStateResult
       unsubStatus?.();
       unsubEvent?.();
       client?.disconnect();
-      audioRecorderRef.current?.cancel();
+      cancelVoiceSession();
       if (ttsAbortRef.current) {
         ttsAbortRef.current.abort();
         ttsAbortRef.current = null;
       }
       audioPlayerRef.current?.stop();
     };
-  }, [autoConnect, dispatchAndSync, handleVoiceBackendEvent, role, stopSpeakingInternal]);
+  }, [
+    autoConnect,
+    cancelVoiceSession,
+    dispatchAndSync,
+    handleVoiceBackendEvent,
+    role,
+    stopSpeakingInternal,
+    toggleVoiceCapture,
+  ]);
 
   const setListening = useCallback(
     (listening: boolean) => {
@@ -625,132 +712,160 @@ export function useOrbState(options: UseOrbStateOptions = {}): UseOrbStateResult
     });
   }, [forwardCommand]);
 
-  const finishVoiceCapture = useCallback(async () => {
-    if (role !== 'orb' || !audioRecorderRef.current || !voiceClientRef.current) return;
-    if (!audioRecorderRef.current.isRecording() && stateRef.current.voice.state !== 'listening') {
-      return;
-    }
-
-    dispatchAndSync({
-      type: 'SET_VOICE_STATE',
-      voiceState: 'transcribing',
-      timestamp: new Date().toISOString(),
-    });
-
-    try {
-      const recorded = await audioRecorderRef.current.stop();
-      const { text } = await voiceClientRef.current.transcribeAudio(recorded.blob, recorded.mimeType);
-      const parsed = parseVoiceCommand(text);
-
-      if (parsed.type === 'empty') {
-        dispatchAndSync({
-          type: 'SET_VOICE_TRANSCRIPT',
-          transcript: '',
-          lastCommand: null,
-          timestamp: new Date().toISOString(),
-        });
-        dispatchAndSync({
-          type: 'SET_VOICE_STATE',
-          voiceState: 'idle',
-          timestamp: new Date().toISOString(),
-        });
-        return;
-      }
-
-      dispatchAndSync({
-        type: 'SET_VOICE_TRANSCRIPT',
-        transcript: text.trim(),
-        lastCommand: parsed.type,
-        timestamp: new Date().toISOString(),
-      });
-
-      switch (parsed.type) {
-        case 'research':
-        case 'query': {
-          if (ACTIVE_RESEARCH_STATES.has(stateRef.current.research.state)) {
-            await speakText('A research session is already running.');
-            return;
-          }
-          const ok = submitResearch(parsed.query, 'voice');
-          if (ok) {
-            await speakText(`Researching ${parsed.query}.`);
-          } else {
-            dispatchAndSync({
-              type: 'SET_VOICE_STATE',
-              voiceState: 'idle',
-              timestamp: new Date().toISOString(),
-            });
-          }
-          return;
-        }
-        case 'save_highlight': {
-          const ok = saveHighlight();
-          await speakText(ok ? 'Saving highlight.' : 'No active source to highlight.');
-          return;
-        }
-        case 'next_source': {
-          const ok = nextSource();
-          await speakText(ok ? 'Opening next source.' : 'No active research session.');
-          return;
-        }
-        case 'skip_source': {
-          const ok = skipSource();
-          await speakText(ok ? 'Skipping this source.' : 'No active research session.');
-          return;
-        }
-        case 'stop_research': {
-          const ok = stopResearch();
-          await speakText(ok ? 'Stopping research.' : 'No active research session to stop.');
-          return;
-        }
-        case 'explain': {
-          dispatchAndSync({
-            type: 'SET_VOICE_STATE',
-            voiceState: 'thinking',
-            timestamp: new Date().toISOString(),
-          });
-          const activeResearch = stateRef.current.research;
-          const activeSource = activeResearch.sources.find(
-            (s) => s.id === activeResearch.activeSourceId,
-          );
-          const latestHighlight =
-            activeResearch.highlights.length > 0
-              ? activeResearch.highlights[activeResearch.highlights.length - 1]?.passage
-              : undefined;
-          const result = await voiceClientRef.current.explain({
-            prompt: parsed.prompt,
-            requestId: activeResearch.requestId,
+  const explainActiveSource = useCallback(
+    async (prompt: string, signal: AbortSignal): Promise<string> => {
+      setVoiceState('thinking');
+      const research = stateRef.current.research;
+      const activeSource = research.sources.find((s) => s.id === research.activeSourceId);
+      const latestHighlight = research.highlights[research.highlights.length - 1]?.passage;
+      try {
+        const result = await voiceClientRef.current!.explain(
+          {
+            prompt,
+            requestId: research.requestId,
             activeSourceTitle: activeSource?.title,
             activeSourceUrl: activeSource?.url,
             latestHighlight,
-          });
-          await speakText(result.text);
+          },
+          signal,
+        );
+        if (result.available !== false && result.text?.trim()) {
+          return result.text;
+        }
+      } catch {
+        // No working model: answer from what is already known.
+      }
+      return buildExplainFallback(activeSource?.title, latestHighlight);
+    },
+    [setVoiceState],
+  );
+
+  /** Perform the command and return the sentence to speak afterwards, if any. */
+  const runVoiceCommand = useCallback(
+    async (parsed: ParsedVoiceCommand, signal: AbortSignal): Promise<string | null> => {
+      const researchActive = ACTIVE_RESEARCH_STATES.has(stateRef.current.research.state);
+      switch (parsed.type) {
+        case 'research':
+        case 'query':
+          if (researchActive) {
+            return 'A research session is already running.';
+          }
+          if (
+            stateRef.current.connectionStatus !== 'connected' ||
+            !submitResearch(parsed.query, 'voice')
+          ) {
+            return 'Research service is not connected.';
+          }
+          return `Researching ${parsed.query}.`;
+        case 'save_highlight':
+          return researchActive && saveHighlight()
+            ? 'Saving highlight.'
+            : 'No active source to highlight.';
+        case 'next_source':
+          return researchActive && nextSource()
+            ? 'Opening next source.'
+            : 'No active research session.';
+        case 'skip_source':
+          return researchActive && skipSource()
+            ? 'Skipping this source.'
+            : 'No active research session.';
+        case 'stop':
+          // "Stop" said over DICE's own voice means "be quiet", which listening already did.
+          if (interruptedSpeechRef.current || !researchActive) {
+            return null;
+          }
+          return stopResearch() ? 'Stopping research.' : null;
+        case 'stop_research':
+          return researchActive && stopResearch()
+            ? 'Stopping research.'
+            : 'No active research session to stop.';
+        case 'explain':
+          return explainActiveSource(parsed.prompt, signal);
+        case 'stop_speaking':
+        case 'empty':
+          return null;
+      }
+    },
+    [explainActiveSource, nextSource, saveHighlight, skipSource, stopResearch, submitResearch],
+  );
+
+  const finishVoiceCapture = useCallback(
+    async (reason?: AutoStopReason) => {
+      const recorder = audioRecorderRef.current;
+      const voiceClient = voiceClientRef.current;
+      if (role !== 'orb' || !recorder || !voiceClient) return;
+
+      if (capturePhaseRef.current === 'starting') {
+        // Stopped before the microphone opened: nothing was recorded.
+        cancelVoiceSession();
+        setVoiceState('idle');
+        return;
+      }
+      if (capturePhaseRef.current !== 'recording') return;
+
+      if (reason === 'no_speech') {
+        cancelVoiceSession();
+        showVoiceNotice("I didn't hear anything.");
+        return;
+      }
+
+      const session = voiceSessionRef.current;
+      const isStale = () => voiceSessionRef.current !== session;
+      const controller = new AbortController();
+      voiceAbortRef.current = controller;
+      capturePhaseRef.current = 'processing';
+      setVoiceState('transcribing');
+
+      try {
+        const recorded = await recorder.stop();
+        if (isStale()) return;
+        const { text } = await voiceClient.transcribeAudio(
+          recorded.blob,
+          recorded.mimeType,
+          controller.signal,
+        );
+        if (isStale()) return;
+
+        const parsed = parseVoiceCommand(text);
+        if (parsed.type === 'empty') {
+          capturePhaseRef.current = 'idle';
+          showVoiceNotice("I didn't catch that.");
           return;
         }
+
+        dispatchAndSync({
+          type: 'SET_VOICE_TRANSCRIPT',
+          transcript: text.trim(),
+          lastCommand: parsed.type,
+          timestamp: new Date().toISOString(),
+        });
+
+        const reply = await runVoiceCommand(parsed, controller.signal);
+        if (isStale()) return;
+        capturePhaseRef.current = 'idle';
+        if (reply) {
+          // The command has already run; speech continues on its own.
+          void speakText(reply);
+        } else {
+          setVoiceState('idle');
+        }
+      } catch (err) {
+        if (isStale()) return;
+        capturePhaseRef.current = 'idle';
+        showVoiceError(err, 'Voice processing failed.');
       }
-    } catch (err) {
-      const code =
-        err instanceof VoiceClientError || err instanceof AudioRecorderError
-          ? err.code
-          : 'VOICE_ERROR';
-      const message = err instanceof Error ? err.message : 'Voice processing failed.';
-      dispatchAndSync({
-        type: 'SET_VOICE_ERROR',
-        code,
-        message,
-        timestamp: new Date().toISOString(),
-      });
-    }
-  }, [
-    dispatchAndSync,
-    nextSource,
-    role,
-    saveHighlight,
-    skipSource,
-    speakText,
-    stopResearch,
-    submitResearch,
-  ]);
+    },
+    [
+      cancelVoiceSession,
+      dispatchAndSync,
+      role,
+      runVoiceCommand,
+      setVoiceState,
+      showVoiceError,
+      showVoiceNotice,
+      speakText,
+    ],
+  );
 
   finishVoiceCaptureRef.current = finishVoiceCapture;
 
@@ -759,12 +874,8 @@ export function useOrbState(options: UseOrbStateOptions = {}): UseOrbStateResult
       void forwardCommand({ type: 'voice_toggle' });
       return;
     }
-    if (audioRecorderRef.current?.isRecording() || stateRef.current.voice.state === 'listening') {
-      void finishVoiceCapture();
-    } else {
-      void startVoiceCapture();
-    }
-  }, [finishVoiceCapture, forwardCommand, role, startVoiceCapture]);
+    toggleVoiceCapture();
+  }, [forwardCommand, role, toggleVoiceCapture]);
 
   const requestState = useCallback(
     (requestId?: string): boolean => {
