@@ -29,6 +29,8 @@ Hackathon teams move fast, which often results in inconsistent Git commit histor
 **Detected model definitions & artifacts:**
 
 - `SessionValidationResult` (`backend/app/agents/gatekeeper/agent.py`)
+- `SpeakRequest` (`backend/app/api/voice.py`)
+- `ExplainRequest` (`backend/app/api/voice.py`)
 - `SubmitResearchPayload` (`backend/app/models/events.py`)
 - `RequestIdPayload` (`backend/app/models/events.py`)
 - `SaveHighlightPayload` (`backend/app/models/events.py`)
@@ -38,8 +40,6 @@ Hackathon teams move fast, which often results in inconsistent Git commit histor
 - `SubmitResearchCommand` (`backend/app/models/events.py`)
 - `SaveHighlightCommand` (`backend/app/models/events.py`)
 - `AddNoteCommand` (`backend/app/models/events.py`)
-- `NextSourceCommand` (`backend/app/models/events.py`)
-- `SkipSourceCommand` (`backend/app/models/events.py`)
 
 **Training, inference & experimentation scripts:**
 
@@ -72,7 +72,7 @@ npm test
 
 | Layer | Technologies |
 | --- | --- |
-| **Languages** | Python (74 files), TypeScript (21 files), Rust (8 files), YAML (4 files), CSS (4 files) |
+| **Languages** | Python (77 files), TypeScript (28 files), Rust (8 files), YAML (4 files), CSS (4 files) |
 | **Frameworks** | FastAPI, Pydantic, React, Starlette, Vite |
 | **Libraries** | pytest |
 | **Tooling & CI** | GitHub Actions, pre-commit, Git Hooks |
@@ -176,9 +176,9 @@ DICE-FINAL/
 
 Recent changes classified with wHACKiest commit prefixes:
 
-- **`whack`**: add RAM monitor for app, backend and browser memory; transition DICE to human-in-the-loop research workspace; configure economic AWS Bedrock Nova Micro provider
-- **`unbreak`**: reject next/skip before a source is active; propagate structured research errors and align backend integration config
+- **`whack`**: add ElevenLabs voice integration and voice command routing; add RAM monitor for app, backend and browser memory; transition DICE to human-in-the-loop research workspace
 - **`scribble`**: update personalized README [skip ci]; update personalized README [skip ci]; update personalized README [skip ci]
+- **`unbreak`**: reject next/skip before a source is active
 - **`checkpoint`**: add connection, IPC, requestId, and workflow integration tests
 <!-- whackiest:section:recent-activity:end -->
 
