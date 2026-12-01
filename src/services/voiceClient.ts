@@ -38,9 +38,53 @@ export interface ExplainResult {
   available: boolean;
 }
 
+export interface VoiceTimeouts {
+  transcribeMs: number;
+  speakMs: number;
+  explainMs: number;
+}
+
+const DEFAULT_TIMEOUTS: VoiceTimeouts = {
+  transcribeMs: 20000,
+  speakMs: 15000,
+  explainMs: 20000,
+};
+
 export interface VoiceClientOptions {
   baseUrl?: string;
   fetchImpl?: typeof fetch;
+  timeouts?: Partial<VoiceTimeouts>;
+}
+
+/** Run a request that is aborted by the caller's signal and fails with VOICE_TIMEOUT when slow. */
+function withDeadline<T>(
+  timeoutMs: number,
+  signal: AbortSignal | undefined,
+  run: (signal: AbortSignal) => Promise<T>,
+): Promise<T> {
+  const controller = new AbortController();
+  const forwardAbort = () => controller.abort();
+  signal?.addEventListener('abort', forwardAbort, { once: true });
+  if (signal?.aborted) forwardAbort();
+
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  const deadline = new Promise<never>((_, reject) => {
+    timer = setTimeout(() => {
+      reject(
+        new VoiceClientError(
+          'VOICE_TIMEOUT',
+          'The voice service took too long to respond. Please try again.',
+          504,
+        ),
+      );
+      controller.abort();
+    }, timeoutMs);
+  });
+
+  return Promise.race([run(controller.signal), deadline]).finally(() => {
+    clearTimeout(timer);
+    signal?.removeEventListener('abort', forwardAbort);
+  });
 }
 
 export function deriveHttpUrlFromWs(wsUrl?: string): string {
@@ -96,10 +140,12 @@ async function parseErrorResponse(response: Response, fallbackCode: string): Pro
 export class VoiceClient {
   private readonly baseUrl: string;
   private readonly fetchImpl: typeof fetch;
+  private readonly timeouts: VoiceTimeouts;
 
   constructor(options: VoiceClientOptions = {}) {
     this.baseUrl = (options.baseUrl ?? DEFAULT_BACKEND_HTTP_URL).replace(/\/+$/, '');
     this.fetchImpl = options.fetchImpl ?? ((input, init) => fetch(input, init));
+    this.timeouts = { ...DEFAULT_TIMEOUTS, ...options.timeouts };
   }
 
   async getStatus(): Promise<VoiceBackendStatus> {
@@ -110,7 +156,17 @@ export class VoiceClient {
     return (await response.json()) as VoiceBackendStatus;
   }
 
-  async transcribeAudio(audio: Blob, mimeType?: string): Promise<TranscribeResult> {
+  transcribeAudio(audio: Blob, mimeType?: string, signal?: AbortSignal): Promise<TranscribeResult> {
+    return withDeadline(this.timeouts.transcribeMs, signal, (requestSignal) =>
+      this.requestTranscript(audio, mimeType, requestSignal),
+    );
+  }
+
+  private async requestTranscript(
+    audio: Blob,
+    mimeType: string | undefined,
+    signal: AbortSignal,
+  ): Promise<TranscribeResult> {
     const resolvedMime = (mimeType || audio.type || 'audio/webm').split(';')[0].trim() || 'audio/webm';
     let response: Response;
     try {
@@ -121,6 +177,7 @@ export class VoiceClient {
           'X-Audio-Filename': extensionForMime(resolvedMime),
         },
         body: audio,
+        signal,
       });
     } catch (err) {
       throw new VoiceClientError(
@@ -136,7 +193,13 @@ export class VoiceClient {
     return (await response.json()) as TranscribeResult;
   }
 
-  async synthesizeSpeech(text: string, signal?: AbortSignal): Promise<Blob> {
+  synthesizeSpeech(text: string, signal?: AbortSignal): Promise<Blob> {
+    return withDeadline(this.timeouts.speakMs, signal, (requestSignal) =>
+      this.requestSpeech(text, requestSignal),
+    );
+  }
+
+  private async requestSpeech(text: string, signal: AbortSignal): Promise<Blob> {
     let response: Response;
     try {
       response = await this.fetchImpl(`${this.baseUrl}/api/voice/speak`, {
@@ -162,13 +225,23 @@ export class VoiceClient {
     return await response.blob();
   }
 
-  async explain(payload: ExplainPayload): Promise<ExplainResult> {
+  explain(payload: ExplainPayload, signal?: AbortSignal): Promise<ExplainResult> {
+    return withDeadline(this.timeouts.explainMs, signal, (requestSignal) =>
+      this.requestExplanation(payload, requestSignal),
+    );
+  }
+
+  private async requestExplanation(
+    payload: ExplainPayload,
+    signal: AbortSignal,
+  ): Promise<ExplainResult> {
     let response: Response;
     try {
       response = await this.fetchImpl(`${this.baseUrl}/api/voice/explain`, {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify(payload),
+        signal,
       });
     } catch (err) {
       throw new VoiceClientError(

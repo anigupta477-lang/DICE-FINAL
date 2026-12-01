@@ -241,7 +241,7 @@ export function Sidebar() {
             </p>
           )}
 
-          {voice.lastResponse && voiceState === 'speaking' && (
+          {voice.lastResponse && voiceState !== 'listening' && voiceState !== 'transcribing' && (
             <p className="dice-voice-response" title={voice.lastResponse}>
               {voice.lastResponse}
             </p>
