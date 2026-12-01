@@ -11,6 +11,8 @@ from typing import Any
 from app.adapters.research_engine import (
     EmptySelectionError,
     EngineCancelledError,
+    InteractiveBrowserSession,
+    RealResearchEngineAdapter,
     ResearchEngineAdapter,
     ResearchEngineError,
     SourceOpenError,
@@ -84,6 +86,7 @@ class ResearchCoordinator:
         synthesis_agent: SynthesisAgent | None = None,
         session_store: SessionStore | None = None,
         logbook: WorkflowLogbook | None = None,
+        remote_browser_factory: Callable[[JobRecord], Awaitable[InteractiveBrowserSession]] | None = None,
     ) -> None:
         self.settings = settings
         self.research_engine = research_engine
@@ -92,11 +95,12 @@ class ResearchCoordinator:
         self.broadcast = broadcast
         self.session_store = session_store or SessionStore(settings.dice_sessions_dir)
         self.logbook = logbook
+        self._remote_browser_factory = remote_browser_factory
         self._job_sms: dict[str, JobWorkflowStateMachine] = {}
 
     def _persist(self, job: JobRecord) -> None:
         try:
-            self.session_store.save_job(job)
+            self.session_store.save_job(job, user_id=job.user_id)
         except Exception:
             logger.exception(
                 "Failed to persist session state",
@@ -327,7 +331,16 @@ class ResearchCoordinator:
                 await self._handle_cancelled(job, job_sm=job_sm, reason="Stopped by user")
                 return
 
-            job.browser_session = await self.research_engine.open_browser_session()
+            if (
+                self._remote_browser_factory is not None
+                and self.settings.dice_browser_mode == "remote"
+                and isinstance(self.research_engine, RealResearchEngineAdapter)
+            ):
+                job.browser_session = await self.research_engine.open_browser_session(
+                    session_factory=lambda: self._remote_browser_factory(job)
+                )
+            else:
+                job.browser_session = await self.research_engine.open_browser_session()
 
             if job.cancel_event.is_set():
                 await self._handle_cancelled(job, job_sm=job_sm, reason="Stopped by user")
@@ -414,12 +427,18 @@ class ResearchCoordinator:
                 )
 
             if job.browser_session is None:
-                return make_error(
-                    code="BROWSER_UNAVAILABLE",
-                    message="Browser session is not active.",
-                    request_id=job.request_id,
-                    command="save_highlight",
-                )
+                if (
+                    self._remote_browser_factory is not None
+                    and self.settings.dice_browser_mode == "remote"
+                ):
+                    job.browser_session = await self._remote_browser_factory(job)
+                else:
+                    return make_error(
+                        code="BROWSER_UNAVAILABLE",
+                        message="Browser session is not active.",
+                        request_id=job.request_id,
+                        command="save_highlight",
+                    )
 
             try:
                 captured = await job.browser_session.capture_selection()
@@ -536,7 +555,7 @@ class ResearchCoordinator:
             await self.broadcast(make_note_saved(job.request_id, note, timestamp=now))
             return None
 
-    def _require_active_review_session(
+    async def _require_active_review_session(
         self, job: JobRecord, *, command: str, invalid_state_message: str
     ) -> dict[str, Any] | None:
         if job.state != "reviewing" or job.active_source_id is None:
@@ -547,18 +566,24 @@ class ResearchCoordinator:
                 command=command,
             )
         if job.browser_session is None:
-            return make_error(
-                code="BROWSER_UNAVAILABLE",
-                message="Browser session is not active.",
-                request_id=job.request_id,
-                command=command,
-            )
+            if (
+                self._remote_browser_factory is not None
+                and self.settings.dice_browser_mode == "remote"
+            ):
+                job.browser_session = await self._remote_browser_factory(job)
+            else:
+                return make_error(
+                    code="BROWSER_UNAVAILABLE",
+                    message="Browser session is not active.",
+                    request_id=job.request_id,
+                    command=command,
+                )
         return None
 
     async def handle_next_source(self, job: JobRecord) -> dict[str, Any] | None:
         """Mark active source reviewed (unless failed/skipped) and advance or complete."""
         async with job.command_lock:
-            err = self._require_active_review_session(
+            err = await self._require_active_review_session(
                 job,
                 command="next_source",
                 invalid_state_message="Cannot advance source outside an active review session.",
@@ -581,7 +606,7 @@ class ResearchCoordinator:
     async def handle_skip_source(self, job: JobRecord) -> dict[str, Any] | None:
         """Mark active source skipped and advance or complete."""
         async with job.command_lock:
-            err = self._require_active_review_session(
+            err = await self._require_active_review_session(
                 job,
                 command="skip_source",
                 invalid_state_message="Cannot skip source outside an active review session.",

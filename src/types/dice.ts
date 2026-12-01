@@ -197,6 +197,7 @@ export interface DiceAppState {
 export type ClientCommand =
   | {
       type: 'submit_research';
+      commandId?: string;
       payload: {
         requestId: string;
         query: string;
@@ -205,6 +206,7 @@ export type ClientCommand =
     }
   | {
       type: 'save_highlight';
+      commandId?: string;
       payload: {
         requestId: string;
         sourceId?: string;
@@ -212,6 +214,7 @@ export type ClientCommand =
     }
   | {
       type: 'add_note';
+      commandId?: string;
       payload: {
         requestId: string;
         sourceId: string;
@@ -221,18 +224,21 @@ export type ClientCommand =
     }
   | {
       type: 'next_source';
+      commandId?: string;
       payload: {
         requestId: string;
       };
     }
   | {
       type: 'skip_source';
+      commandId?: string;
       payload: {
         requestId: string;
       };
     }
   | {
       type: 'stop_research';
+      commandId?: string;
       payload: {
         requestId: string;
       };
@@ -241,6 +247,20 @@ export type ClientCommand =
       type: 'request_state';
       payload: {
         requestId?: string;
+        lastSeq?: number;
+      };
+    }
+  | {
+      type: 'browser_result';
+      commandId?: string;
+      payload: {
+        requestId: string;
+        commandId: string;
+        action: 'open_source' | 'capture_selection' | 'close';
+        ok: boolean;
+        data?: Record<string, unknown> | null;
+        errorCode?: string | null;
+        errorMessage?: string | null;
       };
     }
   | {
@@ -248,7 +268,7 @@ export type ClientCommand =
       payload?: Record<string, never>;
     };
 
-export type BackendEvent =
+export type BackendEvent = (
   | {
       type: 'research.submitted';
       payload: {
@@ -404,6 +424,43 @@ export type BackendEvent =
       };
     }
   | {
+      type: 'browser.open_source';
+      payload: {
+        requestId: string;
+        commandId: string;
+        url: string;
+        sourceId?: string;
+        timestamp?: string;
+      };
+    }
+  | {
+      type: 'browser.capture_selection';
+      payload: {
+        requestId: string;
+        commandId: string;
+        sourceId?: string;
+        timestamp?: string;
+      };
+    }
+  | {
+      type: 'browser.close';
+      payload: {
+        requestId: string;
+        commandId?: string;
+        timestamp?: string;
+      };
+    }
+  | {
+      type: 'command.ack';
+      payload: {
+        commandId: string;
+        commandType?: string;
+        requestId?: string;
+        status?: string;
+        timestamp?: string;
+      };
+    }
+  | {
       type: 'pong';
       payload: {
         timestamp: string;
@@ -418,7 +475,8 @@ export type BackendEvent =
         command?: string;
         timestamp: string;
       };
-    };
+    }
+) & { seq?: number };
 
 // ============================================================================
 // Actions & Pure State Reducer

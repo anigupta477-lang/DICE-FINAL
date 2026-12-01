@@ -4,7 +4,7 @@ import {
   type SavedSessionDetail,
   type SavedSessionSummary,
 } from '../types/dice';
-import { DEFAULT_BACKEND_HTTP_URL } from './voiceClient';
+import { getAccessToken, resolveBackendHttpUrl } from './authClient';
 
 /** Read-only HTTP access to saved sessions. Never opens a WebSocket. */
 export class SessionsClientError extends Error {
@@ -23,6 +23,7 @@ export interface SessionsClientOptions {
   baseUrl?: string;
   fetchImpl?: typeof fetch;
   signal?: AbortSignal;
+  getAccessToken?: () => Promise<string | null> | string | null;
 }
 
 /** Return the URL only when it is a valid http(s) URL, otherwise null. */
@@ -38,10 +39,19 @@ export function safeHttpUrl(url: unknown): string | null {
 
 async function getJson(path: string, opts: SessionsClientOptions): Promise<unknown> {
   const doFetch = opts.fetchImpl ?? fetch;
-  const base = (opts.baseUrl ?? DEFAULT_BACKEND_HTTP_URL).replace(/\/+$/, '');
+  const base = (opts.baseUrl ?? resolveBackendHttpUrl()).replace(/\/+$/, '');
+  const token = await (opts.getAccessToken ?? getAccessToken)();
+  const headers: Record<string, string> = {};
+  if (token) {
+    headers.Authorization = `Bearer ${token}`;
+  }
   let response: Response;
   try {
-    response = await doFetch(`${base}${path}`, { method: 'GET', signal: opts.signal });
+    response = await doFetch(`${base}${path}`, {
+      method: 'GET',
+      signal: opts.signal,
+      ...(token ? { headers } : {}),
+    });
   } catch {
     throw new SessionsClientError(
       'SESSIONS_UNAVAILABLE',

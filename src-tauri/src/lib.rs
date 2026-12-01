@@ -2,12 +2,14 @@ mod backend;
 mod position;
 mod ram_monitor;
 mod shortcuts;
+mod sidecar;
 mod windows;
 
 use backend::{get_backend_status, BackendState};
 use position::{get_orb_position, restore_orb_position, save_orb_position, schedule_orb_position_save, PositionState};
 use ram_monitor::{get_ram_snapshot, RamMonitorState};
 use shortcuts::{get_shortcut_status, init_voice_shortcut, update_voice_shortcut, ShortcutState};
+use sidecar::{get_sidecar_status, SidecarState};
 use tauri::{Manager, WindowEvent};
 use windows::{
     broadcast_state, dispatch_research_command, hide_sidebar, hide_sidebar_internal,
@@ -22,6 +24,7 @@ pub fn run() {
         .manage(SidebarState::default())
         .manage(ShortcutState::default())
         .manage(BackendState::default())
+        .manage(SidecarState::default())
         .manage(RamMonitorState::default())
         .invoke_handler(tauri::generate_handler![
             get_orb_position,
@@ -34,6 +37,7 @@ pub fn run() {
             dispatch_research_command,
             request_state_sync,
             get_backend_status,
+            get_sidecar_status,
             get_ram_snapshot,
             get_shortcut_status,
             update_voice_shortcut,
@@ -49,6 +53,7 @@ pub fn run() {
             init_voice_shortcut(app_handle, &shortcut_state);
 
             backend::start_backend_if_needed(app_handle.clone());
+            sidecar::start_sidecar_if_needed(app_handle.clone());
 
             Ok(())
         })
@@ -80,6 +85,7 @@ pub fn run() {
         .expect("error while building DICE Tauri application")
         .run(|app_handle, event| {
             if let tauri::RunEvent::Exit = event {
+                sidecar::shutdown_sidecar(app_handle);
                 backend::shutdown_backend(app_handle);
             }
         });

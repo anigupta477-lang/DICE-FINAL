@@ -1,0 +1,16 @@
+.venv/
+venv/
+__pycache__/
+*.py[cod]
+*$py.class
+.pytest_cache/
+.env
+.env.*
+!.env.example
+data/
+logs/
+app/tests/
+research/tests/
+.git/
+.gitignore
+*.log

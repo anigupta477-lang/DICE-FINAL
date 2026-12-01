@@ -7,9 +7,12 @@ import logging
 import os
 import re
 import tempfile
+import threading
+from dataclasses import fields as dataclass_fields
 from pathlib import Path
 from typing import Any
 
+from app.models.events import utc_now_iso
 from app.models.jobs import JobRecord
 from app.models.research import CitationItem, HighlightItem, NoteItem, SourceItem
 
@@ -18,6 +21,7 @@ _VALID_SESSION_ID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$")
 _MAX_SESSION_BYTES = 5 * 1024 * 1024
 _MAX_LIST_SCAN = 500
 _MAX_ITEMS = 500
+_ACTIVE_STATES = {"discovering", "awaiting_review", "reviewing"}
 _STATES = {
     "idle", "discovering", "awaiting_review", "reviewing",
     "completed", "failed", "cancelled",
@@ -67,14 +71,32 @@ class SessionStore:
     def __init__(self, base_dir: str | Path) -> None:
         self.base_dir = Path(base_dir)
         self.base_dir.mkdir(parents=True, exist_ok=True)
+        self._lock = threading.RLock()
+        self._events: dict[tuple[str, str], dict[int, dict[str, Any]]] = {}
+        self._commands: dict[tuple[str, str], dict[str, Any]] = {}
 
     def session_path(self, request_id: str) -> Path:
         return self.base_dir / f"{_sanitize_request_id(request_id)}.json"
 
-    def save_job(self, job: JobRecord) -> Path:
+    @staticmethod
+    def _effective_user_id(user_id: str | None) -> str:
+        return user_id if user_id else "local"
+
+    @staticmethod
+    def _matches_user(data: dict[str, Any], user_id: str | None) -> bool:
+        if user_id is None or user_id == "local":
+            return True
+        owner = data.get("userId")
+        return isinstance(owner, str) and owner == user_id
+
+    def save_job(self, job: JobRecord, *, user_id: str = "local") -> Path:
         """Atomically persist a JobRecord snapshot to disk."""
+        job_user_id = getattr(job, "user_id", "local")
+        effective_user_id = user_id if user_id != "local" else (job_user_id or "local")
+        last_seq = int(getattr(job, "last_seq", 0) or 0)
         payload: dict[str, Any] = {
             "requestId": job.request_id,
+            "userId": effective_user_id,
             "query": job.query,
             "mode": job.mode,
             "state": job.state,
@@ -91,6 +113,7 @@ class SessionStore:
                 "notes": job.validation_notes,
                 "issues": list(job.validation_issues),
             },
+            "lastEventSeq": last_seq,
             "synthesisDisabled": True,
             "error": job.error,
         }
@@ -131,30 +154,41 @@ class SessionStore:
         with target.open("r", encoding="utf-8") as fh:
             return json.load(fh)
 
-    def load_job(self, request_id: str) -> JobRecord | None:
+    @staticmethod
+    def _build_job_from_dict(data: dict[str, Any]) -> JobRecord:
+        validation = data.get("validation") or {}
+        kwargs: dict[str, Any] = {
+            "request_id": data["requestId"],
+            "query": data["query"],
+            "mode": data.get("mode", "text"),
+            "state": data.get("state", "completed"),
+            "created_at": data.get("createdAt", ""),
+            "updated_at": data.get("updatedAt", ""),
+            "active_source_id": data.get("activeSourceId"),
+            "sources": [SourceItem.model_validate(s) for s in data.get("sources", [])],
+            "highlights": [HighlightItem.model_validate(h) for h in data.get("highlights", [])],
+            "notes": [NoteItem.model_validate(n) for n in data.get("notes", [])],
+            "citations": [CitationItem.model_validate(c) for c in data.get("citations", [])],
+            "validation_status": validation.get("status", "pending"),
+            "validation_passed": validation.get("passed"),
+            "validation_notes": validation.get("notes"),
+            "validation_issues": list(validation.get("issues", [])),
+            "error": data.get("error"),
+        }
+        job_field_names = {f.name for f in dataclass_fields(JobRecord)}
+        if "user_id" in job_field_names:
+            owner = data.get("userId")
+            kwargs["user_id"] = owner if isinstance(owner, str) and owner else "local"
+        if "last_seq" in job_field_names:
+            kwargs["last_seq"] = int(data.get("lastEventSeq", 0) or 0)
+        return JobRecord(**kwargs)
+
+    def load_job(self, request_id: str, *, user_id: str | None = None) -> JobRecord | None:
         """Rehydrate a JobRecord from disk if present."""
         data = self.load_raw(request_id)
-        if data is None:
+        if data is None or not self._matches_user(data, user_id):
             return None
-        validation = data.get("validation") or {}
-        return JobRecord(
-            request_id=data["requestId"],
-            query=data["query"],
-            mode=data.get("mode", "text"),
-            state=data.get("state", "completed"),
-            created_at=data.get("createdAt", ""),
-            updated_at=data.get("updatedAt", ""),
-            active_source_id=data.get("activeSourceId"),
-            sources=[SourceItem.model_validate(s) for s in data.get("sources", [])],
-            highlights=[HighlightItem.model_validate(h) for h in data.get("highlights", [])],
-            notes=[NoteItem.model_validate(n) for n in data.get("notes", [])],
-            citations=[CitationItem.model_validate(c) for c in data.get("citations", [])],
-            validation_status=validation.get("status", "pending"),
-            validation_passed=validation.get("passed"),
-            validation_notes=validation.get("notes"),
-            validation_issues=list(validation.get("issues", [])),
-            error=data.get("error"),
-        )
+        return self._build_job_from_dict(data)
 
     # ------------------------------------------------------------------
     # Read-only access for the saved-sessions API
@@ -217,7 +251,12 @@ class SessionStore:
                 continue
         return out
 
-    def list_sessions(self, limit: int = 50) -> list[dict[str, Any]]:
+    def list_sessions(
+        self,
+        limit: int = 50,
+        *,
+        user_id: str | None = None,
+    ) -> list[dict[str, Any]]:
         """Summaries of saved sessions, newest first; corrupt files are skipped."""
         limit = max(1, min(limit, _MAX_LIST_SCAN))
         candidates: list[tuple[float, Path]] = []
@@ -242,6 +281,8 @@ class SessionStore:
             except SessionStoreError:
                 logger.warning("Skipping unreadable saved session")
                 continue
+            if not self._matches_user(data, user_id):
+                continue
             state = self._str(data.get("state"))
             summaries.append(
                 {
@@ -259,10 +300,17 @@ class SessionStore:
         summaries.sort(key=lambda s: s["updatedAt"] or s["createdAt"], reverse=True)
         return summaries[:limit]
 
-    def load_session(self, session_id: str) -> dict[str, Any]:
+    def load_session(
+        self,
+        session_id: str,
+        *,
+        user_id: str | None = None,
+    ) -> dict[str, Any]:
         """Return a normalized camelCase session payload (read-only)."""
         target = self._readable_path(session_id)
         data = self._read_json_object(target)
+        if not self._matches_user(data, user_id):
+            raise SessionNotFoundError("session not found")
         validation = data.get("validation")
         if not isinstance(validation, dict):
             validation = {}
@@ -301,3 +349,115 @@ class SessionStore:
             "synthesisDisabled": True,
             "error": error if isinstance(error, str) else None,
         }
+
+    def list_active_jobs(self) -> list[tuple[str, JobRecord]]:
+        """Return (user_id, JobRecord) pairs for non-terminal sessions on disk."""
+        active: list[tuple[str, JobRecord]] = []
+        try:
+            paths = list(self.base_dir.glob("*.json"))
+        except OSError:
+            return []
+        for path in paths:
+            if path.name.startswith(".") or path.is_symlink():
+                continue
+            if not _VALID_SESSION_ID_RE.match(path.stem) or ".." in path.stem:
+                continue
+            try:
+                data = self._read_json_object(path)
+            except SessionStoreError:
+                continue
+            if data.get("state") not in _ACTIVE_STATES:
+                continue
+            try:
+                job = self._build_job_from_dict(data)
+            except (KeyError, ValueError, TypeError):
+                continue
+            owner = data.get("userId")
+            effective_user = owner if isinstance(owner, str) and owner else "local"
+            active.append((effective_user, job))
+        return active
+
+    def append_event(
+        self,
+        request_id: str,
+        *,
+        user_id: str,
+        seq: int,
+        event_type: str,
+        payload: dict[str, Any],
+    ) -> None:
+        """Record a sequenced event in memory for local/file-backed replay."""
+        key = (self._effective_user_id(user_id), request_id)
+        with self._lock:
+            bucket = self._events.setdefault(key, {})
+            bucket[seq] = {
+                "seq": seq,
+                "event_type": event_type,
+                "payload": dict(payload),
+                "created_at": utc_now_iso(),
+            }
+
+    def list_events_since(
+        self,
+        request_id: str,
+        *,
+        user_id: str,
+        after_seq: int,
+    ) -> list[dict[str, Any]]:
+        """Return in-memory events with seq > after_seq ordered by seq ASC."""
+        key = (self._effective_user_id(user_id), request_id)
+        with self._lock:
+            bucket = self._events.get(key, {})
+            return [
+                dict(entry)
+                for seq_num, entry in sorted(bucket.items(), key=lambda item: item[0])
+                if seq_num > after_seq
+            ]
+
+    def get_processed_command(
+        self,
+        user_id: str,
+        command_id: str,
+    ) -> dict[str, Any] | None:
+        """Return recorded command metadata if already processed."""
+        key = (self._effective_user_id(user_id), command_id)
+        with self._lock:
+            entry = self._commands.get(key)
+            return dict(entry) if entry is not None else None
+
+    def record_processed_command(
+        self,
+        user_id: str,
+        command_id: str,
+        *,
+        request_id: str | None,
+        command_type: str,
+        response_payload: dict[str, Any] | None = None,
+    ) -> bool:
+        """Record a processed command idempotently; returns True if newly inserted."""
+        uid = self._effective_user_id(user_id)
+        key = (uid, command_id)
+        with self._lock:
+            if key in self._commands:
+                return False
+            self._commands[key] = {
+                "user_id": uid,
+                "command_id": command_id,
+                "request_id": request_id,
+                "command_type": command_type,
+                "response_payload": dict(response_payload) if response_payload is not None else None,
+                "created_at": utc_now_iso(),
+            }
+            return True
+
+    def check_health(self) -> tuple[bool, str | None]:
+        """Verify the session directory exists and is accessible."""
+        try:
+            self.base_dir.mkdir(parents=True, exist_ok=True)
+            return True, None
+        except OSError as exc:
+            return False, str(exc)
+
+    def close(self) -> None:
+        """No-op for file-backed session store."""
+        return None

@@ -18,6 +18,14 @@ export interface BackendStatusPayload {
   error: string | null;
 }
 
+export interface SidecarStatusPayload {
+  ready: boolean;
+  url: string;
+  token: string;
+  managed: boolean;
+  error: string | null;
+}
+
 export interface RamCategoryStats {
   current: number | null;
   baseline: number | null;
@@ -36,7 +44,7 @@ export interface VoiceHotkeyPayload {
 }
 
 export type ResearchCommandMessage =
-  | Exclude<ClientCommand, { type: 'ping' }>
+  | Exclude<ClientCommand, { type: 'ping' | 'browser_result' }>
   | { type: 'voice_toggle' }
   | { type: 'voice_stop_speaking' };
 
@@ -168,6 +176,16 @@ export async function requestStateSync(): Promise<void> {
 export async function getBackendStatus(): Promise<BackendStatusPayload> {
   return safeInvoke<BackendStatusPayload>('get_backend_status', undefined, {
     ready: false,
+    managed: false,
+    error: null,
+  });
+}
+
+export async function getSidecarStatus(): Promise<SidecarStatusPayload> {
+  return safeInvoke<SidecarStatusPayload>('get_sidecar_status', undefined, {
+    ready: false,
+    url: 'http://127.0.0.1:8765',
+    token: '',
     managed: false,
     error: null,
   });
