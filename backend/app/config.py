@@ -22,6 +22,7 @@ class Settings(BaseSettings):
     dice_port: int = 8000
     dice_max_sources: int = Field(default=6, ge=1, le=6)
     dice_log_level: str = "INFO"
+    dice_logbook_path: str = "logs/workflow_logbook.jsonl"
     dice_research_engine_mode: Literal["real", "mock"] = "real"
     dice_research_engine_module: str = "research:run_research"
 
@@ -29,9 +30,10 @@ class Settings(BaseSettings):
     ollama_model: str = ""
     ollama_synthesis_model: str = ""
     ollama_gatekeeper_model: str = ""
-    ollama_timeout_seconds: float = Field(default=90.0, gt=0)
+    ollama_timeout_seconds: float = Field(default=300.0, gt=0)
     ollama_health_timeout_seconds: float = Field(default=3.0, gt=0)
     ollama_temperature: float = Field(default=0.2, ge=0.0, le=2.0)
+    ollama_think: bool = False
     ollama_max_retries: int = Field(default=1, ge=0, le=5)
 
     @field_validator("dice_max_sources", mode="before")

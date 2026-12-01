@@ -158,6 +158,7 @@ class OllamaClient:
             ],
             "stream": False,
             "format": "json",
+            "think": self.settings.ollama_think,
             "options": {"temperature": self.settings.ollama_temperature},
         }
 

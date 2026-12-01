@@ -43,6 +43,8 @@ Desktop.ini
 # Logs & temporary files
 *.log
 *.tmp
+logs/
+backend/logs/
 
 # Node & Vite
 node_modules/

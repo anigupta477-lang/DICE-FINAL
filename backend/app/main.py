@@ -16,6 +16,7 @@ from app.config import Settings, get_settings
 from app.logging_config import configure_logging
 from app.orchestration.coordinator import ResearchCoordinator
 from app.orchestration.job_manager import JobManager
+from app.orchestration.logbook import WorkflowLogbook
 from app.providers.ollama import OllamaClient
 
 
@@ -31,6 +32,7 @@ def create_app(
 
     ollama = ollama_client or OllamaClient(cfg)
     engine = research_engine or build_research_engine_adapter(cfg)
+    logbook = WorkflowLogbook(cfg.dice_logbook_path)
     job_manager = JobManager()
     synthesis_agent = SynthesisAgent(cfg, ollama)
     gatekeeper_agent = GatekeeperAgent(cfg, ollama)
@@ -40,6 +42,7 @@ def create_app(
         synthesis_agent=synthesis_agent,
         gatekeeper_agent=gatekeeper_agent,
         broadcast=job_manager.broadcast,
+        logbook=logbook,
     )
     job_manager.set_coordinator(coordinator)
 
@@ -70,6 +73,7 @@ def create_app(
     application.state.settings = cfg
     application.state.ollama_client = ollama
     application.state.research_engine = engine
+    application.state.logbook = logbook
     application.state.job_manager = job_manager
 
     application.include_router(health_router)
