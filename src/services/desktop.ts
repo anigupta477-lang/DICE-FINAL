@@ -18,6 +18,19 @@ export interface BackendStatusPayload {
   error: string | null;
 }
 
+export interface RamCategoryStats {
+  current: number | null;
+  baseline: number | null;
+  peak: number | null;
+}
+
+export interface RamSnapshot {
+  desktop_app: RamCategoryStats;
+  backend: RamCategoryStats;
+  playwright_chromium: RamCategoryStats;
+  system_total_bytes: number;
+}
+
 export type ResearchCommandMessage = Exclude<ClientCommand, { type: 'ping' }>;
 
 export const DICE_EVENTS = {
@@ -144,6 +157,10 @@ export async function getBackendStatus(): Promise<BackendStatusPayload> {
     managed: false,
     error: null,
   });
+}
+
+export async function getRamSnapshot(): Promise<RamSnapshot | null> {
+  return safeInvoke<RamSnapshot | null>('get_ram_snapshot', undefined, null);
 }
 
 export function onResearchCommand(

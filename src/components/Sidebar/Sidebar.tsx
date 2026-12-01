@@ -10,6 +10,7 @@ import {
 } from '../../types/dice';
 import { ResearchInput } from '../ResearchInput/ResearchInput';
 import { ResearchProgress } from '../ResearchProgress/ResearchProgress';
+import { RamMonitor } from '../RamMonitor/RamMonitor';
 import { formatResearchMarkdown } from './exportMarkdown';
 import './Sidebar.css';
 
@@ -501,6 +502,8 @@ export function Sidebar() {
               </div>
             )}
           </section>
+
+          <RamMonitor visible={cardVisible} />
         </div>
 
         {/* 7. Actions */}
