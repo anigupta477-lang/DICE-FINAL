@@ -28,25 +28,25 @@ Hackathon teams move fast, which often results in inconsistent Git commit histor
 
 **Detected model definitions & artifacts:**
 
+- `SessionValidationResult` (`backend/app/agents/gatekeeper/agent.py`)
 - `SubmitResearchPayload` (`backend/app/models/events.py`)
 - `RequestIdPayload` (`backend/app/models/events.py`)
+- `SaveHighlightPayload` (`backend/app/models/events.py`)
+- `AddNotePayload` (`backend/app/models/events.py`)
+- `RequestStatePayload` (`backend/app/models/events.py`)
 - `PingPayload` (`backend/app/models/events.py`)
 - `SubmitResearchCommand` (`backend/app/models/events.py`)
-- `StopResearchCommand` (`backend/app/models/events.py`)
-- `ResumeResearchCommand` (`backend/app/models/events.py`)
-- `PingCommand` (`backend/app/models/events.py`)
-- `DiscoveredSource` (`backend/app/models/research.py`)
-- `ProcessedSource` (`backend/app/models/research.py`)
-- `EvidenceItem` (`backend/app/models/research.py`)
-- `CitationMetadata` (`backend/app/models/research.py`)
-- `ProcessingError` (`backend/app/models/research.py`)
+- `SaveHighlightCommand` (`backend/app/models/events.py`)
+- `AddNoteCommand` (`backend/app/models/events.py`)
+- `NextSourceCommand` (`backend/app/models/events.py`)
+- `SkipSourceCommand` (`backend/app/models/events.py`)
 
 **Training, inference & experimentation scripts:**
 
 - `backend/app/tests/test_models_and_events.py`
 - `backend/research/models.py`
 
-**ML Frameworks:** FastAPI, Pydantic, React, Vite
+**ML Frameworks:** FastAPI, Pydantic, React, Starlette, Vite
 <!-- whackiest:section:model-architecture:end -->
 
 <!-- whackiest:section:datasets:start -->
@@ -72,8 +72,8 @@ npm test
 
 | Layer | Technologies |
 | --- | --- |
-| **Languages** | Python (70 files), TypeScript (16 files), Rust (7 files), YAML (4 files), CSS (3 files) |
-| **Frameworks** | FastAPI, Pydantic, React, Vite |
+| **Languages** | Python (74 files), TypeScript (18 files), Rust (7 files), YAML (4 files), CSS (3 files) |
+| **Frameworks** | FastAPI, Pydantic, React, Starlette, Vite |
 | **Libraries** | pytest |
 | **Tooling & CI** | GitHub Actions, pre-commit, Git Hooks |
 <!-- whackiest:section:tech-stack:end -->
@@ -176,7 +176,7 @@ DICE-FINAL/
 
 Recent changes classified with wHACKiest commit prefixes:
 
-- **`whack`**: configure economic AWS Bedrock Nova Micro provider; increase Ollama timeout, add workflow logbook and implicit state machines; connect Orb and Sidebar to backend WebSocket with requestId filtering
+- **`whack`**: transition DICE to human-in-the-loop research workspace; configure economic AWS Bedrock Nova Micro provider; increase Ollama timeout, add workflow logbook and implicit state machines
 - **`scribble`**: update personalized README [skip ci]; update personalized README [skip ci]; update personalized README [skip ci]
 - **`checkpoint`**: add connection, IPC, requestId, and workflow integration tests
 - **`unbreak`**: propagate structured research errors and align backend integration config
