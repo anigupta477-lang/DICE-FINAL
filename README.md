@@ -72,7 +72,7 @@ npm test
 
 | Layer | Technologies |
 | --- | --- |
-| **Languages** | Python (68 files), TypeScript (16 files), Rust (7 files), YAML (4 files), CSS (3 files) |
+| **Languages** | Python (70 files), TypeScript (16 files), Rust (7 files), YAML (4 files), CSS (3 files) |
 | **Frameworks** | FastAPI, Pydantic, React, Vite |
 | **Libraries** | pytest |
 | **Tooling & CI** | GitHub Actions, pre-commit, Git Hooks |
@@ -176,9 +176,9 @@ DICE-FINAL/
 
 Recent changes classified with wHACKiest commit prefixes:
 
-- **`whack`**: increase Ollama timeout, add workflow logbook and implicit state machines; connect Orb and Sidebar to backend WebSocket with requestId filtering; add Tauri backend lifecycle management and cross-window IPC
-- **`checkpoint`**: add connection, IPC, requestId, and workflow integration tests
+- **`whack`**: configure economic AWS Bedrock Nova Micro provider; increase Ollama timeout, add workflow logbook and implicit state machines; connect Orb and Sidebar to backend WebSocket with requestId filtering
 - **`scribble`**: update personalized README [skip ci]; update personalized README [skip ci]; update personalized README [skip ci]
+- **`checkpoint`**: add connection, IPC, requestId, and workflow integration tests
 - **`unbreak`**: propagate structured research errors and align backend integration config
 <!-- whackiest:section:recent-activity:end -->
 
