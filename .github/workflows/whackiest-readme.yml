@@ -1,0 +1,56 @@
+name: wHACKiest Personalized README
+
+on:
+  push:
+    branches:
+      - main
+    paths-ignore:
+      - 'README.md'
+  workflow_dispatch:
+    inputs:
+      dry_run:
+        description: 'Preview README generation without committing changes'
+        required: false
+        default: 'false'
+        type: boolean
+      use_llm:
+        description: 'Enable LLM enrichment if API key secret is configured'
+        required: false
+        default: 'true'
+        type: boolean
+
+permissions:
+  contents: write
+
+concurrency:
+  group: whackiest-readme-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  update-readme:
+    name: Update Personalized README
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+
+      - name: Run wHACKiest README Generator
+        uses: ./
+        env:
+          OPENAI_API_KEY: ${{ secrets.OPENAI_API_KEY }}
+          GEMINI_API_KEY: ${{ secrets.GEMINI_API_KEY }}
+          ANTHROPIC_API_KEY: ${{ secrets.ANTHROPIC_API_KEY }}
+        with:
+          repo-path: '.'
+          readme-path: 'README.md'
+          use-llm: ${{ github.event_name == 'workflow_dispatch' && format('{0}', inputs.use_llm) || 'true' }}
+          dry-run: ${{ github.event_name == 'workflow_dispatch' && format('{0}', inputs.dry_run) || 'false' }}
+          commit-changes: 'true'
+          commit-message: 'scribble: update personalized README [skip ci]'

@@ -1,0 +1,6 @@
+{
+  "llm_provider": "gemini",
+  "llm_model": "gemini-2.0-flash",
+  "problem_file": "PROBLEM_STATEMENT.md",
+  "readme_path": "README.md"
+}
