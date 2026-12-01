@@ -3,8 +3,27 @@ export type OrbVisualState =
   | 'listening'
   | 'processing'
   | 'working'
+  | 'speaking'
   | 'completed'
   | 'error';
+
+export type VoiceState =
+  | 'idle'
+  | 'listening'
+  | 'transcribing'
+  | 'thinking'
+  | 'speaking'
+  | 'error';
+
+export interface VoiceSessionState {
+  state: VoiceState;
+  transcript: string;
+  lastCommand: string | null;
+  lastResponse: string;
+  errorCode: string | null;
+  errorMessage: string | null;
+  updatedAt: string | null;
+}
 
 export type ResearchState =
   | 'idle'
@@ -125,6 +144,7 @@ export type ConnectionStatus =
 export interface DiceAppState {
   orbVisualState: OrbVisualState;
   listening: boolean;
+  voice: VoiceSessionState;
   sidebarVisible: boolean;
   connectionStatus: ConnectionStatus;
   connectionError: string | null;
@@ -371,6 +391,16 @@ export type BackendEvent =
 export type DiceAction =
   | { type: 'VOICE_TOGGLED'; listening?: boolean }
   | { type: 'SET_LISTENING'; listening: boolean }
+  | { type: 'SET_VOICE_STATE'; voiceState: VoiceState; timestamp?: string }
+  | {
+      type: 'SET_VOICE_TRANSCRIPT';
+      transcript: string;
+      lastCommand?: string | null;
+      timestamp?: string;
+    }
+  | { type: 'SET_VOICE_RESPONSE'; response: string; timestamp?: string }
+  | { type: 'SET_VOICE_ERROR'; code: string; message: string; timestamp?: string }
+  | { type: 'CLEAR_VOICE_ERROR' }
   | { type: 'SET_SIDEBAR_VISIBLE'; visible: boolean }
   | { type: 'SET_CONNECTION_STATUS'; status: ConnectionStatus; error?: string | null }
   | { type: 'SET_SHORTCUT_STATUS'; status: ShortcutStatus }
@@ -435,10 +465,23 @@ export function createInitialResearchState(): ResearchProgressState {
   };
 }
 
+export function createInitialVoiceState(): VoiceSessionState {
+  return {
+    state: 'idle',
+    transcript: '',
+    lastCommand: null,
+    lastResponse: '',
+    errorCode: null,
+    errorMessage: null,
+    updatedAt: null,
+  };
+}
+
 export function createInitialDiceState(): DiceAppState {
   return {
     orbVisualState: 'idle',
     listening: false,
+    voice: createInitialVoiceState(),
     sidebarVisible: false,
     connectionStatus: 'disconnected',
     connectionError: null,
@@ -454,11 +497,20 @@ export function createInitialDiceState(): DiceAppState {
 }
 
 /**
- * Purely derives the Orb's 6 visual states from the current application state.
+ * Purely derives the Orb's visual states from the current application state.
  */
 export function deriveOrbVisualState(state: DiceAppState): OrbVisualState {
-  if (state.listening) {
+  if (state.listening || state.voice?.state === 'listening') {
     return 'listening';
+  }
+  if (state.voice?.state === 'speaking') {
+    return 'speaking';
+  }
+  if (state.voice?.state === 'transcribing' || state.voice?.state === 'thinking') {
+    return 'processing';
+  }
+  if (state.voice?.state === 'error') {
+    return 'error';
   }
 
   switch (state.research.state) {
@@ -921,6 +973,12 @@ export function reduceDiceState(state: DiceAppState, action: DiceAction): DiceAp
       return withDerivedOrb({
         ...state,
         listening,
+        voice: {
+          ...state.voice,
+          state: listening ? 'listening' : 'idle',
+          errorCode: listening ? null : state.voice.errorCode,
+          errorMessage: listening ? null : state.voice.errorMessage,
+        },
       });
     }
 
@@ -928,6 +986,78 @@ export function reduceDiceState(state: DiceAppState, action: DiceAction): DiceAp
       return withDerivedOrb({
         ...state,
         listening: action.listening,
+        voice: {
+          ...state.voice,
+          state: action.listening
+            ? 'listening'
+            : state.voice.state === 'listening'
+              ? 'idle'
+              : state.voice.state,
+          errorCode: action.listening ? null : state.voice.errorCode,
+          errorMessage: action.listening ? null : state.voice.errorMessage,
+        },
+      });
+
+    case 'SET_VOICE_STATE': {
+      const listening = action.voiceState === 'listening';
+      const clearErr = action.voiceState !== 'error';
+      return withDerivedOrb({
+        ...state,
+        listening,
+        voice: {
+          ...state.voice,
+          state: action.voiceState,
+          errorCode: clearErr ? null : state.voice.errorCode,
+          errorMessage: clearErr ? null : state.voice.errorMessage,
+          updatedAt: action.timestamp ?? state.voice.updatedAt,
+        },
+      });
+    }
+
+    case 'SET_VOICE_TRANSCRIPT':
+      return {
+        ...state,
+        voice: {
+          ...state.voice,
+          transcript: action.transcript,
+          lastCommand:
+            action.lastCommand !== undefined ? action.lastCommand : state.voice.lastCommand,
+          updatedAt: action.timestamp ?? state.voice.updatedAt,
+        },
+      };
+
+    case 'SET_VOICE_RESPONSE':
+      return {
+        ...state,
+        voice: {
+          ...state.voice,
+          lastResponse: action.response,
+          updatedAt: action.timestamp ?? state.voice.updatedAt,
+        },
+      };
+
+    case 'SET_VOICE_ERROR':
+      return withDerivedOrb({
+        ...state,
+        listening: false,
+        voice: {
+          ...state.voice,
+          state: 'error',
+          errorCode: action.code,
+          errorMessage: action.message,
+          updatedAt: action.timestamp ?? state.voice.updatedAt,
+        },
+      });
+
+    case 'CLEAR_VOICE_ERROR':
+      return withDerivedOrb({
+        ...state,
+        voice: {
+          ...state.voice,
+          state: state.voice.state === 'error' ? 'idle' : state.voice.state,
+          errorCode: null,
+          errorMessage: null,
+        },
       });
 
     case 'SET_SIDEBAR_VISIBLE':

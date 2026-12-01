@@ -31,11 +31,19 @@ export interface RamSnapshot {
   system_total_bytes: number;
 }
 
-export type ResearchCommandMessage = Exclude<ClientCommand, { type: 'ping' }>;
+export interface VoiceHotkeyPayload {
+  state: 'pressed' | 'released';
+}
+
+export type ResearchCommandMessage =
+  | Exclude<ClientCommand, { type: 'ping' }>
+  | { type: 'voice_toggle' }
+  | { type: 'voice_stop_speaking' };
 
 export const DICE_EVENTS = {
   SIDEBAR_VISIBILITY: 'dice://sidebar-visibility',
   VOICE_TOGGLE: 'dice://voice-toggle',
+  VOICE_HOTKEY: 'dice://voice-hotkey',
   STATE_SYNC: 'dice://state-sync',
   RESEARCH_COMMAND: 'dice://research-command',
   STATE_SYNC_REQUEST: 'dice://state-sync-request',
@@ -137,6 +145,12 @@ export function onSidebarVisibility(
 
 export function onVoiceToggle(handler: () => void): Promise<UnlistenFn> {
   return safeListen<null>(DICE_EVENTS.VOICE_TOGGLE, () => handler());
+}
+
+export function onVoiceHotkey(
+  handler: (payload: VoiceHotkeyPayload) => void,
+): Promise<UnlistenFn> {
+  return safeListen<VoiceHotkeyPayload>(DICE_EVENTS.VOICE_HOTKEY, handler);
 }
 
 export function onStateSync<T>(handler: (payload: T) => void): Promise<UnlistenFn> {

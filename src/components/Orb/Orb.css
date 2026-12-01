@@ -216,7 +216,29 @@
   );
 }
 
-/* 5. Completed: soft serene glow confirmation */
+/* 5. Speaking: soft rhythmic pearl voice luminescence + gentle pulse rings */
+.dice-orb-wrapper[data-state='speaking'] .dice-orb-glow {
+  opacity: 0.9;
+  background: radial-gradient(
+    circle,
+    rgba(255, 255, 255, 0.96) 0%,
+    rgba(91, 124, 250, 0.24) 50%,
+    rgba(91, 124, 250, 0) 76%
+  );
+  animation: dice-orb-luminesce 1.2s ease-in-out infinite;
+}
+
+.dice-orb-wrapper[data-state='speaking'] .dice-orb-ring--primary {
+  border-color: rgba(91, 124, 250, 0.42);
+  animation: dice-orb-ripple 1.4s cubic-bezier(0.22, 0.61, 0.36, 1) infinite;
+}
+
+.dice-orb-wrapper[data-state='speaking'] .dice-orb-ring--secondary {
+  border-color: rgba(255, 255, 255, 0.9);
+  animation: dice-orb-ripple 1.4s cubic-bezier(0.22, 0.61, 0.36, 1) 0.7s infinite;
+}
+
+/* 6. Completed: soft serene glow confirmation */
 .dice-orb-wrapper[data-state='completed'] .dice-orb-glow {
   opacity: 0.85;
   background: radial-gradient(

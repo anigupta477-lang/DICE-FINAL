@@ -1,10 +1,17 @@
 use serde::{Deserialize, Serialize};
-use std::sync::Mutex;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
 use tauri::{AppHandle, Emitter, State};
 use tauri_plugin_global_shortcut::{GlobalShortcutExt, Shortcut, ShortcutState as PluginShortcutState};
 
 pub const DEFAULT_VOICE_SHORTCUT: &str = "Alt+Space";
 pub const EVENT_VOICE_TOGGLE: &str = "dice://voice-toggle";
+pub const EVENT_VOICE_HOTKEY: &str = "dice://voice-hotkey";
+
+#[derive(Debug, Clone, Serialize)]
+pub struct VoiceHotkeyPayload {
+    pub state: &'static str,
+}
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ShortcutStatus {
@@ -41,9 +48,20 @@ fn register_shortcut_inner(app: &AppHandle, shortcut_str: &str) -> ShortcutStatu
         }
     };
 
-    match app.global_shortcut().on_shortcut(parsed, |app, _shortcut, event| {
-        if event.state == PluginShortcutState::Pressed {
-            let _ = app.emit(EVENT_VOICE_TOGGLE, ());
+    let is_pressed = Arc::new(AtomicBool::new(false));
+
+    match app.global_shortcut().on_shortcut(parsed, move |app, _shortcut, event| {
+        match event.state {
+            PluginShortcutState::Pressed => {
+                if !is_pressed.swap(true, Ordering::SeqCst) {
+                    let _ = app.emit(EVENT_VOICE_HOTKEY, VoiceHotkeyPayload { state: "pressed" });
+                }
+            }
+            PluginShortcutState::Released => {
+                if is_pressed.swap(false, Ordering::SeqCst) {
+                    let _ = app.emit(EVENT_VOICE_HOTKEY, VoiceHotkeyPayload { state: "released" });
+                }
+            }
         }
     }) {
         Ok(()) => ShortcutStatus {
