@@ -92,6 +92,7 @@ export function useOrbState(options: UseOrbStateOptions = {}): UseOrbStateResult
   const ttsAbortRef = useRef<AbortController | null>(null);
   const speechGenRef = useRef(0);
   const voiceRequestIdsRef = useRef<Set<string>>(new Set());
+  const startPromiseRef = useRef<Promise<boolean> | null>(null);
 
   if (role === 'orb') {
     if (!clientRef.current) {
@@ -103,7 +104,9 @@ export function useOrbState(options: UseOrbStateOptions = {}): UseOrbStateResult
         : new VoiceClient({ baseUrl: deriveHttpUrlFromWs(wsUrl) });
     }
     if (!audioRecorderRef.current) {
-      audioRecorderRef.current = audioRecorderFactory ? audioRecorderFactory() : new AudioRecorder();
+      audioRecorderRef.current = audioRecorderFactory
+        ? audioRecorderFactory()
+        : new AudioRecorder({ keepWarmMs: 60_000 });
     }
     if (!audioPlayerRef.current) {
       audioPlayerRef.current = audioPlayerFactory ? audioPlayerFactory() : new VoiceAudioPlayer();
@@ -281,26 +284,36 @@ export function useOrbState(options: UseOrbStateOptions = {}): UseOrbStateResult
 
   const startVoiceCapture = useCallback(async () => {
     if (role !== 'orb' || !audioRecorderRef.current) return;
-    if (audioRecorderRef.current.isRecording()) return;
+    if (audioRecorderRef.current.isRecording() || startPromiseRef.current) return;
 
     stopSpeakingInternal();
-    try {
-      await audioRecorderRef.current.start();
-      dispatchAndSync({
-        type: 'SET_VOICE_STATE',
-        voiceState: 'listening',
-        timestamp: new Date().toISOString(),
-      });
-    } catch (err) {
-      const code = err instanceof AudioRecorderError ? err.code : 'MIC_ACCESS_FAILED';
-      const message = err instanceof Error ? err.message : 'Failed to start microphone.';
-      dispatchAndSync({
-        type: 'SET_VOICE_ERROR',
-        code,
-        message,
-        timestamp: new Date().toISOString(),
-      });
-    }
+    dispatchAndSync({
+      type: 'SET_VOICE_STATE',
+      voiceState: 'listening',
+      timestamp: new Date().toISOString(),
+    });
+
+    const startTask = (async () => {
+      try {
+        await audioRecorderRef.current!.start();
+        return true;
+      } catch (err) {
+        const code = err instanceof AudioRecorderError ? err.code : 'MIC_ACCESS_FAILED';
+        const message = err instanceof Error ? err.message : 'Failed to start microphone.';
+        dispatchAndSync({
+          type: 'SET_VOICE_ERROR',
+          code,
+          message,
+          timestamp: new Date().toISOString(),
+        });
+        return false;
+      } finally {
+        startPromiseRef.current = null;
+      }
+    })();
+
+    startPromiseRef.current = startTask;
+    await startTask;
   }, [dispatchAndSync, role, stopSpeakingInternal]);
 
   const startVoiceCaptureRef = useRef(startVoiceCapture);
@@ -344,6 +357,10 @@ export function useOrbState(options: UseOrbStateOptions = {}): UseOrbStateResult
     }
 
     if (role === 'orb') {
+      if (typeof navigator !== 'undefined' && navigator.mediaDevices) {
+        void audioRecorderRef.current?.warmUp();
+      }
+
       void onVoiceToggle(() => {
         if (active) {
           if (audioRecorderRef.current?.isRecording() || stateRef.current.voice.state === 'listening') {
@@ -508,7 +525,7 @@ export function useOrbState(options: UseOrbStateOptions = {}): UseOrbStateResult
       unsubStatus?.();
       unsubEvent?.();
       client?.disconnect();
-      audioRecorderRef.current?.cancel();
+      audioRecorderRef.current?.dispose();
       if (ttsAbortRef.current) {
         ttsAbortRef.current.abort();
         ttsAbortRef.current = null;
@@ -627,6 +644,10 @@ export function useOrbState(options: UseOrbStateOptions = {}): UseOrbStateResult
 
   const finishVoiceCapture = useCallback(async () => {
     if (role !== 'orb' || !audioRecorderRef.current || !voiceClientRef.current) return;
+    if (startPromiseRef.current) {
+      const started = await startPromiseRef.current;
+      if (!started) return;
+    }
     if (!audioRecorderRef.current.isRecording() && stateRef.current.voice.state !== 'listening') {
       return;
     }

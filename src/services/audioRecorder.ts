@@ -10,6 +10,8 @@ export class AudioRecorderError extends Error {
 
 export interface MediaTrackLike {
   stop(): void;
+  enabled?: boolean;
+  readyState?: string;
 }
 
 export interface MediaStreamLike {
@@ -30,6 +32,7 @@ export interface AudioRecorderOptions {
   getUserMedia?: (constraints: MediaStreamConstraints) => Promise<MediaStreamLike>;
   createMediaRecorder?: (stream: MediaStreamLike, mimeType?: string) => MediaRecorderLike;
   isTypeSupported?: (mimeType: string) => boolean;
+  keepWarmMs?: number;
 }
 
 export interface RecordedAudio {
@@ -61,13 +64,17 @@ export class AudioRecorder {
     mimeType?: string,
   ) => MediaRecorderLike;
   private readonly isTypeSupportedFn: (mimeType: string) => boolean;
+  private readonly keepWarmMs: number;
 
   private stream: MediaStreamLike | null = null;
   private recorder: MediaRecorderLike | null = null;
   private chunks: Blob[] = [];
   private activeMimeType = 'audio/webm';
+  private warmTimer: ReturnType<typeof setTimeout> | null = null;
+  private streamPromise: Promise<MediaStreamLike> | null = null;
 
   constructor(options: AudioRecorderOptions = {}) {
+    this.keepWarmMs = options.keepWarmMs ?? 0;
     this.getUserMediaFn =
       options.getUserMedia ??
       ((constraints) => {
@@ -101,42 +108,118 @@ export class AudioRecorder {
     return this.recorder !== null && this.recorder.state === 'recording';
   }
 
+  private hasLiveStream(): boolean {
+    if (!this.stream) return false;
+    const tracks = this.stream.getTracks();
+    return tracks.length > 0 && tracks.every((t) => t.readyState !== 'ended');
+  }
+
+  private clearWarmTimer(): void {
+    if (this.warmTimer !== null) {
+      clearTimeout(this.warmTimer);
+      this.warmTimer = null;
+    }
+  }
+
+  private scheduleWarmRelease(): void {
+    this.clearWarmTimer();
+    if (this.keepWarmMs <= 0) {
+      this.releaseStream();
+      return;
+    }
+    if (this.stream) {
+      this.stream.getTracks().forEach((track) => {
+        track.enabled = false;
+      });
+    }
+    this.warmTimer = setTimeout(() => {
+      this.warmTimer = null;
+      if (!this.isRecording()) {
+        this.releaseStream();
+      }
+    }, this.keepWarmMs);
+  }
+
+  private async acquireStream(): Promise<MediaStreamLike> {
+    this.clearWarmTimer();
+    if (this.hasLiveStream() && this.stream) {
+      this.stream.getTracks().forEach((track) => {
+        track.enabled = true;
+      });
+      return this.stream;
+    }
+
+    if (this.streamPromise) {
+      const existing = await this.streamPromise;
+      existing.getTracks().forEach((track) => {
+        track.enabled = true;
+      });
+      return existing;
+    }
+
+    const promise = (async () => {
+      this.releaseStream();
+      try {
+        const stream = await this.getUserMediaFn({
+          audio: {
+            echoCancellation: false,
+            noiseSuppression: true,
+            autoGainControl: true,
+          },
+        });
+        this.stream = stream;
+        return stream;
+      } catch (err) {
+        if (err instanceof AudioRecorderError) {
+          throw err;
+        }
+        const name = err instanceof Error ? err.name : '';
+        if (name === 'NotAllowedError' || name === 'PermissionDeniedError') {
+          throw new AudioRecorderError(
+            'MIC_PERMISSION_DENIED',
+            'Microphone permission was denied. Allow microphone access and try again.',
+          );
+        }
+        if (name === 'NotFoundError' || name === 'DevicesNotFoundError') {
+          throw new AudioRecorderError('MIC_NOT_FOUND', 'No microphone device was found.');
+        }
+        throw new AudioRecorderError(
+          'MIC_ACCESS_FAILED',
+          err instanceof Error ? err.message : 'Failed to access microphone.',
+        );
+      } finally {
+        this.streamPromise = null;
+      }
+    })();
+
+    this.streamPromise = promise;
+    return promise;
+  }
+
+  /**
+   * Best-effort pre-warm of the microphone stream so push-to-talk starts without cold-start delay.
+   */
+  async warmUp(): Promise<void> {
+    if (this.keepWarmMs <= 0 || this.isRecording() || this.hasLiveStream()) {
+      return;
+    }
+    try {
+      await this.acquireStream();
+      if (!this.isRecording()) {
+        this.scheduleWarmRelease();
+      }
+    } catch {
+      // Ignore pre-warm failures (e.g., permission not yet granted or no mic device).
+    }
+  }
+
   async start(): Promise<void> {
     if (this.isRecording()) {
       return;
     }
 
-    this.releaseStream();
     this.chunks = [];
-
-    let stream: MediaStreamLike;
-    try {
-      stream = await this.getUserMediaFn({
-        audio: {
-          echoCancellation: true,
-          noiseSuppression: true,
-          autoGainControl: true,
-        },
-      });
-    } catch (err) {
-      if (err instanceof AudioRecorderError) {
-        throw err;
-      }
-      const name = err instanceof Error ? err.name : '';
-      if (name === 'NotAllowedError' || name === 'PermissionDeniedError') {
-        throw new AudioRecorderError(
-          'MIC_PERMISSION_DENIED',
-          'Microphone permission was denied. Allow microphone access and try again.',
-        );
-      }
-      if (name === 'NotFoundError' || name === 'DevicesNotFoundError') {
-        throw new AudioRecorderError('MIC_NOT_FOUND', 'No microphone device was found.');
-      }
-      throw new AudioRecorderError(
-        'MIC_ACCESS_FAILED',
-        err instanceof Error ? err.message : 'Failed to access microphone.',
-      );
-    }
+    const stream = await this.acquireStream();
 
     const selectedMime = PREFERRED_MIME_TYPES.find((type) => this.isTypeSupportedFn(type));
     try {
@@ -151,10 +234,9 @@ export class AudioRecorder {
         }
       };
 
-      recorder.start(100);
+      recorder.start(50);
     } catch (err) {
-      stream.getTracks().forEach((track) => track.stop());
-      this.stream = null;
+      this.releaseStream();
       this.recorder = null;
       if (err instanceof AudioRecorderError) {
         throw err;
@@ -219,6 +301,7 @@ export class AudioRecorder {
   }
 
   cancel(): void {
+    this.clearWarmTimer();
     const recorder = this.recorder;
     if (recorder) {
       recorder.ondataavailable = null;
@@ -232,10 +315,17 @@ export class AudioRecorder {
         }
       }
     }
-    this.cleanup();
+    this.recorder = null;
+    this.chunks = [];
+    this.releaseStream();
+  }
+
+  dispose(): void {
+    this.cancel();
   }
 
   private releaseStream(): void {
+    this.clearWarmTimer();
     if (this.stream) {
       this.stream.getTracks().forEach((track) => track.stop());
       this.stream = null;
@@ -243,8 +333,12 @@ export class AudioRecorder {
   }
 
   private cleanup(): void {
-    this.releaseStream();
     this.recorder = null;
     this.chunks = [];
+    if (this.keepWarmMs > 0 && this.hasLiveStream()) {
+      this.scheduleWarmRelease();
+    } else {
+      this.releaseStream();
+    }
   }
 }
