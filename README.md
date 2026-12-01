@@ -72,7 +72,7 @@ npm test
 
 | Layer | Technologies |
 | --- | --- |
-| **Languages** | Python (83 files), TypeScript (40 files), Rust (8 files), YAML (4 files), CSS (4 files) |
+| **Languages** | Python (85 files), TypeScript (40 files), Rust (8 files), YAML (4 files), CSS (4 files) |
 | **Frameworks** | FastAPI, Pydantic, React, Starlette, Vite |
 | **Libraries** | pytest |
 | **Tooling & CI** | GitHub Actions, pre-commit, Git Hooks |
@@ -177,8 +177,10 @@ DICE-FINAL/
 
 Recent changes classified with wHACKiest commit prefixes:
 
-- **`unbreak`**: reject invalid job/agent transitions before mutating state and fix lost stop during source open; pin every research browser connection through a validating egress proxy; make voice capture stop itself, survive races, and understand commands
-- **`whack`**: add saved research sessions list with read-only reopen; expand CI to test DICE frontend, backend, research engine and Tauri; add real audio level meter for speaking Orb and distinct review state
+- **`unbreak`**: resolve merge conflicts with origin/main in voice recorder and orb hook; reject invalid job/agent transitions before mutating state and fix lost stop during source open; pin every research browser connection through a validating egress proxy
+- **`checkpoint`**: align Gemini provider test model with gemini-3.8-flash
+- **`tune`**: default Gemini provider to gemini-flash-lite-latest for free tier; reduce voice listening startup latency with warm mic stream
+- **`whack`**: add free-tier Google AI Studio Gemini provider; add saved research sessions list with read-only reopen; expand CI to test DICE frontend, backend, research engine and Tauri
 - **`scribble`**: update personalized README [skip ci]; update personalized README [skip ci]
 <!-- whackiest:section:recent-activity:end -->
 
