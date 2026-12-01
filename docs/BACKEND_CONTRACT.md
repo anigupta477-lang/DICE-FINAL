@@ -564,6 +564,18 @@ backend/
 | `pytest-asyncio>=0.24.0` | `1.5.0` | `py3-none-any` | Compatible |
 | `respx>=0.22.0` | `0.23.1` | `py2.py3-none-any` | Compatible |
 
+### 9.2 Research Engine Setup & Windows Launch Command
+1. **Playwright Browser Binary:** After installing `backend/requirements.txt`, install Chromium for Playwright:
+   ```powershell
+   playwright install chromium
+   ```
+2. **Tavily API Key:** Set `TAVILY_API_KEY=` in `backend/.env` (see `backend/.env.example`) before running with `DICE_RESEARCH_ENGINE_MODE=real`.
+3. **Verified Windows Launch Command:** Launch `uvicorn` without `--reload` so it uses the default Windows Proactor event loop required by Playwright subprocesses:
+   ```powershell
+   cd backend
+   python -m uvicorn app.main:app --host 127.0.0.1 --port 8000
+   ```
+
 ---
 
 ## 10. Assumptions, Open Decisions & Approval Checklist

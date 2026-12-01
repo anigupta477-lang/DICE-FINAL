@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import logging
+import re
 from collections.abc import Awaitable, Callable
 from typing import Any
 
@@ -26,11 +27,51 @@ from app.models.events import (
     utc_now_iso,
 )
 from app.models.jobs import JobRecord
-from app.models.research import FindingItem, ResearchProgressEvent
+from app.models.research import FindingItem, ProcessingError, ResearchProgressEvent
 
 logger = logging.getLogger(__name__)
 
 BroadcastFn = Callable[[dict[str, Any]], Awaitable[None]]
+
+_FATAL_ENGINE_STAGES = frozenset({"discovery", "browser", "validation"})
+_DEFAULT_ENGINE_ERROR = "Research engine failed to extract usable sources."
+_TAVILY_SECRET_RE = re.compile(r"tvly-[A-Za-z0-9_-]+")
+_BEARER_SECRET_RE = re.compile(r"Bearer\s+[A-Za-z0-9._\-+/=]+", re.IGNORECASE)
+_AUTH_HEADER_RE = re.compile(
+    r"(Authorization\s*:\s*)(?!\s*Bearer\b)[^\r\n,;]+",
+    re.IGNORECASE,
+)
+_API_KEY_RE = re.compile(r"(api[_-]?key\s*[:=]\s*)[^\s,;\"']+", re.IGNORECASE)
+
+
+def _sanitize_error_message(message: str) -> str:
+    """Redact API keys, bearer tokens, and auth headers from error strings."""
+    cleaned = _TAVILY_SECRET_RE.sub("tvly-[REDACTED]", message)
+    cleaned = _BEARER_SECRET_RE.sub("Bearer [REDACTED]", cleaned)
+    cleaned = _AUTH_HEADER_RE.sub(r"\1[REDACTED]", cleaned)
+    cleaned = _API_KEY_RE.sub(r"\1[REDACTED]", cleaned)
+    return cleaned.strip()
+
+
+def _extract_engine_error_message(processing_errors: list[ProcessingError]) -> str:
+    """Extract a safe, deduplicated error summary from engine processing_errors."""
+    if not processing_errors:
+        return _DEFAULT_ENGINE_ERROR
+
+    fatal_errors = [
+        err for err in processing_errors if err.stage.strip().lower() in _FATAL_ENGINE_STAGES
+    ]
+    candidates = fatal_errors if fatal_errors else processing_errors
+
+    seen: set[str] = set()
+    messages: list[str] = []
+    for err in candidates:
+        safe_msg = _sanitize_error_message(err.message)
+        if safe_msg and safe_msg not in seen:
+            seen.add(safe_msg)
+            messages.append(safe_msg)
+
+    return "; ".join(messages) if messages else _DEFAULT_ENGINE_ERROR
 
 
 class ResearchCoordinator:
@@ -127,11 +168,9 @@ class ResearchCoordinator:
                 return
 
             if engine_result.completion_status == "failed":
-                await self._emit_agent(job, "scout_swarm", "error", "Research engine failed")
-                await self._handle_failure(
-                    job,
-                    "Research engine failed to extract usable sources.",
-                )
+                error_msg = _extract_engine_error_message(engine_result.processing_errors)
+                await self._emit_agent(job, "scout_swarm", "error", error_msg)
+                await self._handle_failure(job, error_msg)
                 return
 
             await self._emit_agent(
@@ -235,8 +274,9 @@ class ResearchCoordinator:
                 "Research job failed",
                 extra={"request_id": job.request_id, "stage": active_agent},
             )
-            await self._emit_agent(job, active_agent, "error", str(exc))
-            await self._handle_failure(job, str(exc))
+            safe_error = _sanitize_error_message(str(exc)) or "Unexpected research pipeline error."
+            await self._emit_agent(job, active_agent, "error", safe_error)
+            await self._handle_failure(job, safe_error)
 
     async def _handle_cancelled(self, job: JobRecord, active_agent: AgentId) -> None:
         job.state = "interrupted"

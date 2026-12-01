@@ -23,7 +23,7 @@ class Settings(BaseSettings):
     dice_max_sources: int = Field(default=6, ge=1, le=6)
     dice_log_level: str = "INFO"
     dice_research_engine_mode: Literal["real", "mock"] = "real"
-    dice_research_engine_module: str = "research_engine:run_research"
+    dice_research_engine_module: str = "research:run_research"
 
     ollama_base_url: str = "http://127.0.0.1:11434"
     ollama_model: str = ""
