@@ -52,7 +52,7 @@ class Settings(BaseSettings):
     bedrock_timeout_seconds: float = Field(default=60.0, gt=0)
 
     gemini_api_key: str = ""
-    gemini_model: str = "gemini-2.5-flash"
+    gemini_model: str = "gemini-flash-lite-latest"
     gemini_synthesis_model: str = ""
     gemini_gatekeeper_model: str = ""
     gemini_max_output_tokens: int = Field(default=2048, ge=256, le=8192)
