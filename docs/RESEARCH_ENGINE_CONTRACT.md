@@ -1,7 +1,7 @@
-# DICE Research Engine — Contract v3 (verified against Arnav's code)
+# DICE Research Engine — Contract v3.1 (approvals recorded, Tavily verified)
 
-**Status:** DRAFT v3 for Anirudh's approval. **No implementation exists. Phase 1 does not start until approved.**
-**Supersedes:** v2 (`c01747a`). **Integration target:** Arnav's `origin/feature/backend-orchestration` @ `e7f03fd` ("whack: add Phase 0 backend contract docs and Phase 1 FastAPI backend").
+**Status:** DRAFT v3.1 for Anirudh's FINAL approval. **No implementation exists. Phase 1 does not start until he approves this version.**
+**Supersedes:** v3 (`d927b95`). **Changes in v3.1:** Anirudh's decisions recorded (§0.1); Tavily API facts verified (§8.1); X14 error-safety rules (§6.3); X2/X13/X12 updated with Arnav's statements (§12). **Integration target:** Arnav's `origin/feature/backend-orchestration` @ `e7f03fd` ("whack: add Phase 0 backend contract docs and Phase 1 FastAPI backend").
 **Wire protocol source of truth:** `src/types/dice.ts`, `src/services/researchClient.ts`.
 
 Legend: **[V]** verified in code or docs I read · **[D]** decided by Anirudh · **[S]** stated by Arnav in chat, not in code · **[P]** my proposal · **[?]** unresolved · **[X]** conflict, needs approval
@@ -24,6 +24,17 @@ Legend: **[V]** verified in code or docs I read · **[D]** decided by Anirudh ·
 | `backend/app/models/events.py` remainder (event builders), `job_manager.py` first half | **Not read** |
 
 Nothing was run. No test was executed, and I did not import his code.
+
+### 0.1 Anirudh's decisions on v3 [D]
+
+| Item | Decision | Conditions |
+|---|---|---|
+| X14 | **Approved** | Coordinate with Arnav so structured errors reach the frontend. Preserve error codes and meaningful messages. **Never expose API keys or sensitive exception details.** |
+| X6 | **Approved** | `playwright` and `trafilatura` go into `requirements.txt`; `TAVILY_API_KEY=` goes into `.env.example`. Arnav-owned files, so Arnav makes the change. |
+| X5 / X7 | **Approved for V1** | Offsets, heading paths, highlight status stay **internal**. Result preserves source title, URL, best supporting passage, extracted findings, citation metadata. |
+| X2 / X13 | **Pending** Arnav's confirmation | Anirudh wants the module import path and verified uvicorn launch command settled before the final contract. |
+
+Anirudh's instruction: once X2 and X13 are resolved, send him the final contract. **No implementation until he approves it.**
 
 ---
 
@@ -188,15 +199,21 @@ And the outer handlers [V]:
 | ≥1 ok and ≥1 not | `partial` | [V] flows to Synthesis; Gatekeeper reads `partial` |
 | Unexpected exception | `finally` cleanup, then **let it propagate** | [V] coordinator turns `str(exc)` into the user-visible error |
 
-### 6.3 Discrepancy: my errors never reach the user [X14]
+### 6.3 X14 — structured errors must reach the user (APPROVED) [D]
 
-On `completion_status == "failed"` the coordinator **discards `processing_errors`** and shows the fixed string "Research engine failed to extract usable sources." [V]
+Current state [V in `e7f03fd`]: when the engine returns `failed`, `coordinator.py` discards `processing_errors` and emits the fixed text "Research engine failed to extract usable sources." So `DISCOVERY_QUOTA_EXHAUSTED` etc. are invisible today.
 
-So `DISCOVERY_NOT_CONFIGURED`, `DISCOVERY_QUOTA_EXHAUSTED`, `DISCOVERY_AUTH_FAILED` and others — which Anirudh requires to be "clear structured errors" (D3) — are **invisible to the user** in the current coordinator. Required change is in Arnav's file (`coordinator.py` `_handle_failure` message should use `engine_result.processing_errors`). **I must not edit it.** Needs approval. Two alternatives within my ownership, both worse:
-- Raise an exception for discovery-fatal errors so the `except Exception` path shows `str(exc)`. That contradicts his stated "do not raise" rule [S].
-- Keep returning `failed` and accept the generic message.
+Approved fix (Arnav's file, `coordinator.py` `_handle_failure` call site): build the `research.failed` error text from `engine_result.processing_errors`. Arnav makes the change; I do not touch `backend/app/`.
 
-Recommendation: Arnav changes `_handle_failure` to join `processing_errors[*].message`. Anirudh to decide.
+**Engine-side safety rules (Anirudh's condition: never expose API keys or sensitive details):**
+
+1. `ProcessingError.message` is **always** `"<CODE>: <short human sentence>"`, composed from a fixed table of my own strings, e.g. `DISCOVERY_QUOTA_EXHAUSTED: Search quota reached for this month. Try again after the quota resets.`
+2. **Never** put into a message: the API key or any part of it, the `Authorization` header, request headers, raw HTTP bodies, stack traces, file paths, or `str(exception)` of third-party exceptions. Tavily's own `detail.error` text is **not forwarded** (it can contain plan or account details); only my mapped sentence is.
+3. A redaction pass runs on every `ProcessingError.message` before it leaves the engine: any `tvly-[A-Za-z0-9_-]+` token and any `Bearer ...` substring is replaced with `[redacted]`. Tested.
+4. Per-source failures use the same format (`NAV_TIMEOUT: Page did not load within 20 seconds.`) and appear in `processing_errors` with `source_id` and `stage`.
+5. Logs follow the same redaction; the key is never logged, including at DEBUG.
+
+Fixed message table (V1): `DISCOVERY_NOT_CONFIGURED`, `DISCOVERY_AUTH_FAILED`, `DISCOVERY_QUOTA_EXHAUSTED`, `DISCOVERY_RATE_LIMITED`, `DISCOVERY_NETWORK`, `DISCOVERY_BAD_REQUEST`, `DISCOVERY_EMPTY`, `DISCOVERY_BAD_RESPONSE`, `BROWSER_LAUNCH_FAILED`, `BROWSER_CRASHED`, `NAV_TIMEOUT`, `NAV_FAILED`, `URL_REJECTED`, `EXTRACTION_EMPTY`, `CAPTCHA_DETECTED`, `LOGIN_REQUIRED`, `ROBOTS_DENIED`, `NON_HTML`, `CANCELLED`.
 
 ### 6.4 Cancellation points (D) [D]
 
@@ -230,9 +247,36 @@ Design implications for me [P]:
 
 ## 8. Tavily discovery
 
-### 8.1 Facts still unverified [?]
+### 8.1 Tavily API facts — VERIFIED against docs.tavily.com (1 Dec 2026) [V]
 
-Endpoint, auth header, request fields, credit cost per Basic search, response shape, HTTP error codes for auth/quota/rate-limit, free-tier request rate. **None verified against Tavily's docs yet.** Must be checked and recorded before Phase 1 (B3). Assumed 1 credit per Basic search, so one call per job ≈ 1,000 jobs/month.
+| Item | Verified fact |
+|---|---|
+| Endpoint | `POST https://api.tavily.com/search` |
+| Auth | Header `Authorization: Bearer <TAVILY_API_KEY>` (keys look like `tvly-...`) |
+| Body | JSON. `query` (string), `search_depth` (`basic` default; also `advanced`, `fast`, `ultra-fast`), `max_results` (0..20, default 10), `topic` (`general` default), `include_answer`/`include_raw_content`/`include_images` default `false`, `include_domains` (max 300), `exclude_domains` (max 150), `include_usage` |
+| Cost | `basic`, `fast`, `ultra-fast` = **1 credit**; `advanced` = **2 credits** |
+| Credit-cost trap | `auto_parameters: true` may silently switch `search_depth` to `advanced` (2 credits). **I will never enable `auto_parameters` and will always send `search_depth: "basic"` explicitly.** |
+| Free tier | **1,000 credits/month, no credit card required** (Researcher plan). Pay-as-you-go is **$0.008/credit** and is **not** enabled by default |
+| Rate limit | HTTP **429** when exceeded; honor `Retry-After` if present. Free plan reported at ~100 requests/min by a third-party source [not from Tavily's own page; treat as unverified] |
+| Success response | `results[]` each with `title`, `url`, `content` (snippet text), `score` (float), `raw_content` (null unless requested), `id`; top-level `query`, `response_time`, `request_id`, optional `usage.credits` |
+| Error bodies | JSON `{"detail": {"error": "..."}}`. Validation errors (422) use `{"detail": [ {type, loc, msg, input} ]}` |
+
+Documented HTTP errors and my mapping:
+
+| HTTP | Tavily meaning (from docs) | Engine code |
+|---|---|---|
+| 400 | Bad request (e.g. invalid parameter) | `DISCOVERY_BAD_REQUEST` (a bug in my request; log, do not retry) |
+| 401 | Missing or invalid API key | `DISCOVERY_AUTH_FAILED` |
+| 422 | Request body validation error | `DISCOVERY_BAD_REQUEST` |
+| 429 | Excessive requests / rate limit | `DISCOVERY_RATE_LIMITED` (one bounded retry per `Retry-After`) |
+| 432 | Plan usage limit exceeded | `DISCOVERY_QUOTA_EXHAUSTED` |
+| 433 | Pay-as-you-go limit exceeded | `DISCOVERY_QUOTA_EXHAUSTED` |
+| 434 | Live-fetch capacity exceeded (only with `max_age_hours`) | not applicable: I never send `max_age_hours` |
+| 5xx | Internal server error | `DISCOVERY_NETWORK` (service-side; one retry, then fail) |
+
+Budget: **one `basic` search per job = 1 credit ≈ 1,000 jobs/month on the free tier.** The retry-on-empty option stays off by default.
+
+Still not verified: the exact numeric free-tier requests-per-minute limit from Tavily's own page. The 429 path handles it either way.
 
 ### 8.2 Behavior
 
@@ -244,7 +288,7 @@ Endpoint, auth header, request fields, credit cost per Basic search, response sh
 
 ### 8.3 Error codes (in `ProcessingError.message`, `stage="discovery"`)
 
-`DISCOVERY_NOT_CONFIGURED`, `DISCOVERY_AUTH_FAILED`, `DISCOVERY_QUOTA_EXHAUSTED`, `DISCOVERY_RATE_LIMITED`, `DISCOVERY_NETWORK`, `DISCOVERY_EMPTY`, `DISCOVERY_BAD_RESPONSE`. All job-fatal → `completion_status="failed"`. (Visibility to the user: see §6.3.)
+`DISCOVERY_NOT_CONFIGURED`, `DISCOVERY_AUTH_FAILED`, `DISCOVERY_QUOTA_EXHAUSTED`, `DISCOVERY_RATE_LIMITED`, `DISCOVERY_NETWORK`, `DISCOVERY_BAD_REQUEST`, `DISCOVERY_EMPTY`, `DISCOVERY_BAD_RESPONSE`. All job-fatal → `completion_status="failed"`. (Visibility to the user: see §6.3.)
 
 ---
 
@@ -315,19 +359,19 @@ Status key: **Resolved** = verified in code · **Stated** = Arnav said it, code 
 | ID | Item | Status |
 |---|---|---|
 | X1 | Model ownership: `app/models/research.py` owns; I mirror in `backend/research/models.py`; adapter converts | **Resolved** [V]: `model_validate(..., from_attributes=True)` confirmed |
-| X2 | Import path | **Stated, not in code**: still `research_engine:run_research` in `config.py` and `.env.example`; Arnav will change to `research:run_research` |
+| X2 | Import path | **Stated by Arnav, not yet verified.** He reports `config.py`, `.env.example` and the adapter default `module_spec` now read `research:run_research`. Commit `e7f03fd` (the newest I can see) still has the old value. Verify after his push |
 | X3 | Cancel returns `cancelled`; fatal returns `failed`; no raise | **Resolved** [V] in `coordinator.py`; `CancelledError` still handled |
 | X4 | 6 v1 events with no home | **Resolved** [V]: no such `event_type` exists; dropped |
-| X5 | v1 traceability fields (offsets, heading, highlight status, canonical URL, error code) | **Open**. Not representable; kept internal. Approve or propose extension |
-| X6 | `playwright`, `trafilatura` in `requirements.txt`; `TAVILY_API_KEY=` in `.env.example` | **Open**, shared files, approval needed |
-| X7 | `ProcessedSource.snippet` = best passage (what the sidebar shows) | **Open**, confirm. [V] snippet is the only text the UI sees |
+| X5 | v1 traceability fields (offsets, heading, highlight status, canonical URL) | **Approved for V1** by Anirudh: internal only |
+| X6 | `playwright`, `trafilatura` in `requirements.txt`; `TAVILY_API_KEY=` in `.env.example` | **Approved by Anirudh**; Arnav makes the change. Verify after his push |
+| X7 | `ProcessedSource.snippet` = best supporting passage (what the sidebar shows) | **Approved for V1** by Anirudh |
 | X8 | `requestId` absent from `ResearchProgressEvent` | **Resolved** [V]: coordinator adds it from `job.request_id` |
 | X9 | Truthfulness rule | **Resolved**: honored by event timing in §9 |
 | X10 | `sources_discovered` carries only selected ≤6, once | **Resolved** [V]: coordinator slices to `dice_max_sources` anyway |
 | X11 | Source error strings | **Superseded**: `source_failed.error` is **not forwarded** by the coordinator [V]; only final `processing_errors`, which are also dropped on `failed` (see X14) |
-| X12 | Windows Proactor loop inside his server | **Open**. His `main.py` / launch method not inspected; uvicorn `--reload` on Windows can force the selector loop |
-| **X13** | `research` must be importable: `backend/` on `sys.path` | **Open**. Depends on his launch command (`uvicorn app.main:app` from `backend/` works; from repo root does not) |
-| **X14** | Coordinator discards `processing_errors` on `failed`, so D3's "clear structured error" is invisible to the user | **Open**. Needs a change in `coordinator.py` (his). Recommend: use joined `processing_errors` messages in `_handle_failure` |
+| X12 | Windows Proactor loop inside his server | **Stated by Arnav**: launched without `--reload` and without any selector-loop override, so the default ProactorEventLoop is kept. Not yet verified in his code or README. I will still add a startup check in `browser.py` that raises `BROWSER_LAUNCH_FAILED` with a clear message if the loop cannot spawn subprocesses |
+| **X13** | `research` must be importable: `backend/` on `sys.path` | **Stated by Arnav**: `uvicorn app.main:app` is run **from `backend/`**, so both `app` and `research` are top-level importable. Matches my layout. Ask Arnav to record the command in `BACKEND_CONTRACT.md` or a README. Not yet verified in his repo |
+| **X14** | Coordinator discards `processing_errors` on `failed` | **Approved by Anirudh.** Arnav changes `coordinator.py`. Safety rules for my messages in §6.3. Verify after his push |
 | **X15** | Source `url` must equal the discovered URL in all three result lists (both agents match by URL string) | **Resolved by design** [V]. Final redirected URL is kept internal only |
 | **X16** | Default `dice_research_engine_mode="real"` with no `research` package makes the backend unrunnable until Phase 1 exists | **Info**. Dev uses `DICE_RESEARCH_ENGINE_MODE=mock` meanwhile |
 | **X17** | Synthesis/Gatekeeper read only 4k/3k chars of `extracted_text` | **Resolved by design**: best-passage-first ordering, 12k cap |
@@ -339,12 +383,16 @@ Status key: **Resolved** = verified in code · **Stated** = Arnav said it, code 
 
 ## 13. Blockers before Phase 1
 
-| ID | Blocker |
-|---|---|
-| B1 | **Cleared** for the files in §0. Backend tests, `main.py`, `BACKEND_AUDIT.md` not read |
-| B2 | X12/X13: how Arnav launches uvicorn, event loop policy on Windows |
-| B3 | Verify Tavily API facts (§8.1) |
-| B4 | Anirudh approval of X5, X6, X7, X14 and the Phase 1 go-ahead |
+| ID | Blocker | Status |
+|---|---|---|
+| B1 | Read Arnav's implementation | **Cleared** for the files in §0 |
+| B2 | Windows loop / launch command (X12, X13) | **Stated by Arnav**, not yet visible in code |
+| B3 | Tavily API facts | **Cleared**, §8.1 |
+| B4 | Anirudh decisions on X5, X6, X7, X14 | **Cleared**, §0.1 |
+| B5 | Arnav pushes: module path (X2), requirements + `.env.example` (X6), coordinator error message (X14), launch command documented (X13) | **Open**. His branch tip is still `e7f03fd` in my clone |
+| B6 | Anirudh approves **this final contract** | **Open** |
+
+After B5, I will re-read the changed files, mark X2/X6/X13/X14 as verified, and send the final contract to Anirudh.
 
 ---
 
