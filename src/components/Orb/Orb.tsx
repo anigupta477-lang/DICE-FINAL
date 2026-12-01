@@ -1,4 +1,4 @@
-import { useRef, type MouseEvent, type PointerEvent } from 'react';
+import { useEffect, useRef, type MouseEvent, type PointerEvent } from 'react';
 import { useOrbState } from '../../hooks/useOrbState';
 import { startOrbDrag, toggleSidebar } from '../../services/desktop';
 import './Orb.css';
@@ -16,8 +16,30 @@ interface PointerStart {
  * Supports controlled pointer drag (>4px threshold) vs click-to-toggle-sidebar.
  */
 export function Orb() {
-  const { orbVisualState, listening } = useOrbState({ role: 'orb' });
+  const { orbVisualState, listening, subscribeAudioLevel } = useOrbState({ role: 'orb' });
+  const wrapperRef = useRef<HTMLDivElement | null>(null);
   const pointerStartRef = useRef<PointerStart | null>(null);
+
+  // Real audio levels go straight to CSS custom properties: no React re-render per frame.
+  useEffect(() => {
+    return subscribeAudioLevel((sample) => {
+      const el = wrapperRef.current;
+      if (!el) return;
+      if (!sample) {
+        el.removeAttribute('data-level');
+        el.style.removeProperty('--dice-orb-level');
+        el.style.removeProperty('--dice-orb-band-low');
+        el.style.removeProperty('--dice-orb-band-mid');
+        el.style.removeProperty('--dice-orb-band-high');
+        return;
+      }
+      if (el.getAttribute('data-level') !== 'live') el.setAttribute('data-level', 'live');
+      el.style.setProperty('--dice-orb-level', sample.level.toFixed(3));
+      el.style.setProperty('--dice-orb-band-low', sample.bands[0].toFixed(3));
+      el.style.setProperty('--dice-orb-band-mid', sample.bands[1].toFixed(3));
+      el.style.setProperty('--dice-orb-band-high', sample.bands[2].toFixed(3));
+    });
+  }, [subscribeAudioLevel]);
 
   const handlePointerDown = (event: PointerEvent<HTMLButtonElement>) => {
     if (event.button !== 0) {
@@ -62,7 +84,7 @@ export function Orb() {
 
   return (
     <div className="dice-orb-stage" onContextMenu={handleContextMenu}>
-      <div className="dice-orb-wrapper" data-state={orbVisualState}>
+      <div ref={wrapperRef} className="dice-orb-wrapper" data-state={orbVisualState}>
         <div className="dice-orb-glow" aria-hidden="true" />
         <div className="dice-orb-ring dice-orb-ring--primary" aria-hidden="true" />
         <div className="dice-orb-ring dice-orb-ring--secondary" aria-hidden="true" />

@@ -238,6 +238,57 @@
   animation: dice-orb-ripple 1.4s cubic-bezier(0.22, 0.61, 0.36, 1) 0.7s infinite;
 }
 
+/* 5b. Review (human-in-the-loop): calm slow ring + small pending-review accent */
+.dice-orb-wrapper[data-state='review'] .dice-orb-glow {
+  opacity: 0.7;
+  background: radial-gradient(
+    circle,
+    rgba(255, 255, 255, 0.92) 0%,
+    rgba(140, 118, 224, 0.2) 54%,
+    rgba(140, 118, 224, 0) 76%
+  );
+  animation: dice-orb-breathe 6s ease-in-out infinite;
+}
+
+.dice-orb-wrapper[data-state='review'] .dice-orb-ring--primary {
+  border-color: rgba(140, 118, 224, 0.5);
+  transform: scale(1.12);
+  animation: dice-orb-review-ring 6s ease-in-out infinite;
+}
+
+.dice-orb-wrapper[data-state='review']::after {
+  content: '';
+  position: absolute;
+  top: -2px;
+  right: 4px;
+  width: 8px;
+  height: 8px;
+  border-radius: 50%;
+  background: rgba(232, 168, 56, 0.95);
+  box-shadow: 0 0 0 2px rgba(255, 255, 255, 0.9);
+  pointer-events: none;
+  animation: dice-orb-review-dot 3s ease-in-out infinite;
+}
+
+/* Speaking driven by real audio level (CSS variables set on the wrapper) */
+.dice-orb-wrapper[data-state='speaking'][data-level='live'] .dice-orb-glow {
+  animation: none;
+  opacity: calc(0.6 + var(--dice-orb-level, 0) * 0.4);
+  transform: scale(calc(0.98 + var(--dice-orb-level, 0) * 0.16));
+}
+
+.dice-orb-wrapper[data-state='speaking'][data-level='live'] .dice-orb-ring--primary {
+  animation: none;
+  opacity: calc(0.25 + var(--dice-orb-band-low, 0) * 0.6);
+  transform: scale(calc(1.04 + var(--dice-orb-band-low, 0) * 0.3));
+}
+
+.dice-orb-wrapper[data-state='speaking'][data-level='live'] .dice-orb-ring--secondary {
+  animation: none;
+  opacity: calc(0.15 + var(--dice-orb-band-high, 0) * 0.6);
+  transform: scale(calc(1.02 + var(--dice-orb-band-mid, 0) * 0.4));
+}
+
 /* 6. Completed: soft serene glow confirmation */
 .dice-orb-wrapper[data-state='completed'] .dice-orb-glow {
   opacity: 0.85;
@@ -342,6 +393,28 @@
   }
 }
 
+@keyframes dice-orb-review-ring {
+  0%,
+  100% {
+    transform: scale(1.1);
+    opacity: 0.5;
+  }
+  50% {
+    transform: scale(1.16);
+    opacity: 0.85;
+  }
+}
+
+@keyframes dice-orb-review-dot {
+  0%,
+  100% {
+    opacity: 0.7;
+  }
+  50% {
+    opacity: 1;
+  }
+}
+
 @keyframes dice-orb-error-pulse {
   0%,
   100% {
@@ -357,7 +430,14 @@
 @media (prefers-reduced-motion: reduce) {
   .dice-orb-glow,
   .dice-orb-ring,
-  .dice-orb-halo {
+  .dice-orb-halo,
+  .dice-orb-wrapper::after {
     animation: none !important;
+  }
+
+  /* Level-driven speaking: opacity only, no movement */
+  .dice-orb-wrapper[data-level='live'] .dice-orb-glow,
+  .dice-orb-wrapper[data-level='live'] .dice-orb-ring {
+    transform: none !important;
   }
 }

@@ -1,4 +1,5 @@
 import { useCallback, useEffect, useReducer, useRef } from 'react';
+import type { AudioLevelListener } from '../services/audioLevelMeter';
 import { VoiceAudioPlayer } from '../services/audioPlayer';
 import {
   AudioRecorder,
@@ -67,6 +68,7 @@ export interface UseOrbStateResult {
   toggleListening: () => void;
   setListening: (listening: boolean) => void;
   stopSpeaking: () => void;
+  subscribeAudioLevel: (listener: AudioLevelListener) => () => void;
   clearVoiceError: () => void;
   submitResearch: (query: string, mode?: 'voice' | 'text') => boolean;
   saveHighlight: (sourceId?: string) => boolean;
@@ -125,6 +127,12 @@ export function useOrbState(options: UseOrbStateOptions = {}): UseOrbStateResult
       audioPlayerRef.current = audioPlayerFactory ? audioPlayerFactory() : new VoiceAudioPlayer();
     }
   }
+
+  const subscribeAudioLevel = useCallback(
+    (listener: AudioLevelListener) =>
+      audioPlayerRef.current?.subscribeLevel?.(listener) ?? (() => undefined),
+    [],
+  );
 
   const dispatchAndSync = useCallback(
     (action: DiceAction, shouldBroadcast = true) => {
@@ -922,6 +930,7 @@ export function useOrbState(options: UseOrbStateOptions = {}): UseOrbStateResult
     toggleListening,
     setListening,
     stopSpeaking,
+    subscribeAudioLevel,
     clearVoiceError,
     submitResearch,
     saveHighlight,
