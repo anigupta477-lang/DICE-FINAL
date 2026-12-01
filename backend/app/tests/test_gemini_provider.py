@@ -25,7 +25,7 @@ def _gemini_settings(**overrides) -> Settings:
     defaults = {
         "dice_llm_provider": "gemini",
         "gemini_api_key": "test-gemini-key",
-        "gemini_model": "gemini-2.5-flash",
+        "gemini_model": "gemini-3.8-flash",
         "gemini_max_output_tokens": 2048,
         "gemini_temperature": 0.2,
         "dice_research_engine_mode": "mock",
@@ -37,7 +37,7 @@ def _gemini_settings(**overrides) -> Settings:
 async def test_gemini_chat_json_success() -> None:
     with respx.mock(assert_all_called=True) as mock:
         route = mock.post(
-            "https://generativelanguage.googleapis.com/v1beta/models/gemini-2.5-flash:generateContent"
+            "https://generativelanguage.googleapis.com/v1beta/models/gemini-3.8-flash:generateContent"
         ).mock(
             return_value=httpx.Response(
                 200,
@@ -66,7 +66,7 @@ async def test_gemini_chat_json_errors_and_cancellation() -> None:
 
     with respx.mock(assert_all_called=True) as mock:
         mock.post(
-            "https://generativelanguage.googleapis.com/v1beta/models/gemini-2.5-flash:generateContent"
+            "https://generativelanguage.googleapis.com/v1beta/models/gemini-3.8-flash:generateContent"
         ).mock(return_value=httpx.Response(429, json={"error": "rate limit"}))
         client = GeminiClient(_gemini_settings())
         try:
@@ -77,18 +77,18 @@ async def test_gemini_chat_json_errors_and_cancellation() -> None:
 
     with respx.mock(assert_all_called=True) as mock:
         mock.post(
-            "https://generativelanguage.googleapis.com/v1beta/models/gemini-2.5-flash:generateContent"
+            "https://generativelanguage.googleapis.com/v1beta/models/gemini-3.8-flash:generateContent"
         ).mock(return_value=httpx.Response(404, json={"error": "not found"}))
         client = GeminiClient(_gemini_settings())
         try:
-            with pytest.raises(OllamaModelNotFoundError, match="gemini-2.5-flash"):
+            with pytest.raises(OllamaModelNotFoundError, match="gemini-3.8-flash"):
                 await client.chat_json(system_prompt="s", user_prompt="u")
         finally:
             await client.close()
 
     with respx.mock(assert_all_called=True) as mock:
         mock.post(
-            "https://generativelanguage.googleapis.com/v1beta/models/gemini-2.5-flash:generateContent"
+            "https://generativelanguage.googleapis.com/v1beta/models/gemini-3.8-flash:generateContent"
         ).mock(
             return_value=httpx.Response(
                 200,
@@ -112,8 +112,8 @@ async def test_gemini_chat_json_errors_and_cancellation() -> None:
 
 def test_health_endpoint_supports_gemini_provider() -> None:
     with respx.mock(assert_all_called=True) as mock:
-        mock.get("https://generativelanguage.googleapis.com/v1beta/models/gemini-2.5-flash").mock(
-            return_value=httpx.Response(200, json={"name": "models/gemini-2.5-flash"})
+        mock.get("https://generativelanguage.googleapis.com/v1beta/models/gemini-3.8-flash").mock(
+            return_value=httpx.Response(200, json={"name": "models/gemini-3.8-flash"})
         )
         app = create_app(settings=_gemini_settings(dice_synthesis_enabled=True))
         with TestClient(app) as client:
@@ -122,10 +122,10 @@ def test_health_endpoint_supports_gemini_provider() -> None:
             body = resp.json()
             assert body["status"] == "healthy"
             assert body["provider"] == "gemini"
-            assert body["gemini"]["model"] == "gemini-2.5-flash"
+            assert body["gemini"]["model"] == "gemini-3.8-flash"
 
     with respx.mock(assert_all_called=True) as mock:
-        mock.get("https://generativelanguage.googleapis.com/v1beta/models/gemini-2.5-flash").mock(
+        mock.get("https://generativelanguage.googleapis.com/v1beta/models/gemini-3.8-flash").mock(
             return_value=httpx.Response(403, json={"error": "forbidden"})
         )
         app = create_app(settings=_gemini_settings(dice_synthesis_enabled=True))
