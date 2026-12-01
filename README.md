@@ -44,6 +44,7 @@ Hackathon teams move fast, which often results in inconsistent Git commit histor
 **Training, inference & experimentation scripts:**
 
 - `backend/app/tests/test_models_and_events.py`
+- `backend/research/models.py`
 
 **ML Frameworks:** FastAPI, Pydantic, React, Vite
 <!-- whackiest:section:model-architecture:end -->
@@ -51,7 +52,7 @@ Hackathon teams move fast, which often results in inconsistent Git commit histor
 <!-- whackiest:section:datasets:start -->
 ## Datasets & Preprocessing
 
-Data ingestion and preprocessing are integrated into the training pipeline (`backend/app/tests/test_models_and_events.py`).
+Data ingestion and preprocessing are integrated into the training pipeline (`backend/app/tests/test_models_and_events.py`, `backend/research/models.py`).
 <!-- whackiest:section:datasets:end -->
 
 <!-- whackiest:section:evaluation:start -->
@@ -71,7 +72,7 @@ npm test
 
 | Layer | Technologies |
 | --- | --- |
-| **Languages** | Python (51 files), TypeScript (15 files), Rust (6 files), YAML (4 files), CSS (3 files) |
+| **Languages** | Python (66 files), TypeScript (15 files), Rust (6 files), YAML (4 files), CSS (3 files) |
 | **Frameworks** | FastAPI, Pydantic, React, Vite |
 | **Libraries** | pytest |
 | **Tooling & CI** | GitHub Actions, pre-commit, Git Hooks |
@@ -129,7 +130,8 @@ DICE-FINAL/
 ├── backend/
 │   ├── app/
 │   ├── pytest.ini
-│   └── requirements.txt
+│   ├── requirements.txt
+│   └── research/
 ├── docs/
 │   ├── BACKEND_AUDIT.md
 │   ├── BACKEND_CONTRACT.md
@@ -163,7 +165,6 @@ DICE-FINAL/
 │   ├── test_commit_classifier.py
 │   └── test_readme_generator.py
 ├── whackiest/
-│   ├── __init__.py
 └── ...
 ```
 
@@ -175,8 +176,9 @@ DICE-FINAL/
 
 Recent changes classified with wHACKiest commit prefixes:
 
-- **`scribble`**: update personalized README [skip ci]; record approvals and verify tavily api in research contract; verify research engine contract against backend implementation
-- **`whack`**: add Phase 0 backend contract docs and Phase 1 FastAPI backend; implement compact white sidebar and research UI modules; add wHACKiest commit classifier, personalized README generator, and frontend MVP
+- **`unbreak`**: propagate structured research errors and align backend integration config
+- **`whack`**: implement complete research engine package with Tavily and Playwright; add Phase 0 backend contract docs and Phase 1 FastAPI backend; implement compact white sidebar and research UI modules
+- **`scribble`**: update personalized README [skip ci]; update personalized README [skip ci]; record approvals and verify tavily api in research contract
 <!-- whackiest:section:recent-activity:end -->
 
 ## Development
