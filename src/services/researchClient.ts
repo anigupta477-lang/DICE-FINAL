@@ -279,7 +279,6 @@ export class ResearchClient {
         const isReconnect = this.hasConnectedOnce || this.reconnectAttempts > 0;
         this.hasConnectedOnce = true;
         this.reconnectAttempts = 0;
-        this.lastSeq = 0;
         this.setStatus('connected', null);
         if (isReconnect && this.activeRequestId) {
           this.requestState(this.activeRequestId, this.lastSeqByRequest.get(this.activeRequestId));

@@ -142,12 +142,10 @@ class JobManager:
                     self._user_connections.pop(user_id, None)
 
     def _stamp_envelope(self, payload: dict[str, Any]) -> dict[str, Any]:
-        if "eventVersion" in payload and "seq" in payload:
+        if "eventVersion" in payload:
             return payload
-        self._event_seq += 1
         stamped = dict(payload)
         stamped.setdefault("eventVersion", 1)
-        stamped.setdefault("seq", self._event_seq)
         return stamped
 
     async def send_to_socket(self, websocket: WebSocket, payload: dict[str, Any]) -> None:
