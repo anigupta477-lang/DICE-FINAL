@@ -503,16 +503,35 @@ class ResearchCoordinator:
             await self.broadcast(make_note_saved(job.request_id, note, timestamp=now))
             return None
 
+    def _require_active_review_session(
+        self, job: JobRecord, *, command: str, invalid_state_message: str
+    ) -> dict[str, Any] | None:
+        if job.state != "reviewing" or job.active_source_id is None:
+            return make_error(
+                code="INVALID_STATE",
+                message=invalid_state_message,
+                request_id=job.request_id,
+                command=command,
+            )
+        if job.browser_session is None:
+            return make_error(
+                code="BROWSER_UNAVAILABLE",
+                message="Browser session is not active.",
+                request_id=job.request_id,
+                command=command,
+            )
+        return None
+
     async def handle_next_source(self, job: JobRecord) -> dict[str, Any] | None:
         """Mark active source reviewed (unless failed/skipped) and advance or complete."""
         async with job.command_lock:
-            if job.state not in ("awaiting_review", "reviewing"):
-                return make_error(
-                    code="INVALID_STATE",
-                    message="Cannot advance source outside an active review session.",
-                    request_id=job.request_id,
-                    command="next_source",
-                )
+            err = self._require_active_review_session(
+                job,
+                command="next_source",
+                invalid_state_message="Cannot advance source outside an active review session.",
+            )
+            if err is not None:
+                return err
 
             found = self._find_source(job, job.active_source_id)
             if found is not None:
@@ -529,13 +548,13 @@ class ResearchCoordinator:
     async def handle_skip_source(self, job: JobRecord) -> dict[str, Any] | None:
         """Mark active source skipped and advance or complete."""
         async with job.command_lock:
-            if job.state not in ("awaiting_review", "reviewing"):
-                return make_error(
-                    code="INVALID_STATE",
-                    message="Cannot skip source outside an active review session.",
-                    request_id=job.request_id,
-                    command="skip_source",
-                )
+            err = self._require_active_review_session(
+                job,
+                command="skip_source",
+                invalid_state_message="Cannot skip source outside an active review session.",
+            )
+            if err is not None:
+                return err
 
             found = self._find_source(job, job.active_source_id)
             if found is not None:
