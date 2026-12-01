@@ -36,17 +36,17 @@ Hackathon teams move fast, which often results in inconsistent Git commit histor
 - `SaveHighlightPayload` (`backend/app/models/events.py`)
 - `AddNotePayload` (`backend/app/models/events.py`)
 - `RequestStatePayload` (`backend/app/models/events.py`)
+- `BrowserResultPayload` (`backend/app/models/events.py`)
 - `PingPayload` (`backend/app/models/events.py`)
 - `SubmitResearchCommand` (`backend/app/models/events.py`)
 - `SaveHighlightCommand` (`backend/app/models/events.py`)
-- `AddNoteCommand` (`backend/app/models/events.py`)
 
 **Training, inference & experimentation scripts:**
 
 - `backend/app/tests/test_models_and_events.py`
 - `backend/research/models.py`
 
-**ML Frameworks:** FastAPI, Pydantic, React, Starlette, Vite
+**ML Frameworks:** FastAPI, Pydantic, React, Starlette, Uvicorn, Vite
 <!-- whackiest:section:model-architecture:end -->
 
 <!-- whackiest:section:datasets:start -->
@@ -72,8 +72,8 @@ npm test
 
 | Layer | Technologies |
 | --- | --- |
-| **Languages** | Python (85 files), TypeScript (40 files), Rust (8 files), YAML (4 files), CSS (4 files) |
-| **Frameworks** | FastAPI, Pydantic, React, Starlette, Vite |
+| **Languages** | Python (96 files), TypeScript (44 files), Rust (9 files), YAML (6 files), CSS (4 files) |
+| **Frameworks** | FastAPI, Pydantic, React, Starlette, Uvicorn, Vite |
 | **Libraries** | pytest |
 | **Tooling & CI** | GitHub Actions, pre-commit, Git Hooks |
 <!-- whackiest:section:tech-stack:end -->
@@ -90,6 +90,9 @@ npm install
 
 ### Configuration & Environment Variables
 
+- `DICE_ALLOWED_ORIGINS`
+- `DICE_SIDECAR_TOKEN`
+- `DICE_SIDECAR_PORT`
 - `WHACKIEST_NON_INTERACTIVE`
 - `WHACKIEST_NO_LLM`
 
@@ -117,6 +120,7 @@ npm test
 
 - `action.yml` — wHACKiest Personalized README Generator (inputs: repo-path, readme-path, problem-statement-file, problem-statement, use-llm, commit-changes)
 - `.github/workflows/ci.yml` — CI
+- `.github/workflows/deploy-render.yml` — Deploy to Render
 - `.github/workflows/whackiest-readme.yml` — wHACKiest Personalized README
 <!-- whackiest:section:cli-integrations:end -->
 
@@ -128,13 +132,17 @@ DICE-FINAL/
 ├── .github/
 │   └── workflows/
 ├── backend/
+│   ├── .dockerignore
+│   ├── Dockerfile
 │   ├── app/
 │   ├── pytest.ini
+│   ├── requirements-server.txt
 │   ├── requirements.txt
 │   └── research/
 ├── docs/
 │   ├── BACKEND_AUDIT.md
 │   ├── BACKEND_CONTRACT.md
+│   ├── DEPLOYMENT.md
 │   ├── FRONTEND_INTEGRATION_BLOCKERS.md
 │   ├── RESEARCH_AUDIT.md
 │   └── RESEARCH_ENGINE_CONTRACT.md
@@ -142,6 +150,10 @@ DICE-FINAL/
 │   ├── commit-msg
 │   ├── pre-commit
 │   └── prepare-commit-msg
+├── sidecar/
+│   ├── browser_sidecar.py
+│   ├── requirements.txt
+│   └── tests/
 ├── src/
 │   ├── App.tsx
 │   ├── components/
@@ -157,19 +169,11 @@ DICE-FINAL/
 │   ├── Info.plist
 │   ├── build.rs
 │   ├── capabilities/
-│   ├── gen/
-│   ├── icons/
-│   └── ... (2 more)
-├── tests/
-│   ├── __init__.py
-│   ├── test_cli_and_integration.py
-│   ├── test_commit_classifier.py
-│   └── test_readme_generator.py
 └── ...
 └── ...
 ```
 
-**Key files:** `pyproject.toml`, `package.json`, `action.yml`, `.pre-commit-hooks.yaml`, `.github/workflows/ci.yml`, `.github/workflows/whackiest-readme.yml`, `hooks/commit-msg`, `hooks/pre-commit`, `hooks/prepare-commit-msg`, `backend/app/tests/test_models_and_events.py`
+**Key files:** `pyproject.toml`, `package.json`, `action.yml`, `.pre-commit-hooks.yaml`, `.github/workflows/ci.yml`, `.github/workflows/deploy-render.yml`, `.github/workflows/whackiest-readme.yml`, `hooks/commit-msg`, `hooks/pre-commit`, `hooks/prepare-commit-msg`
 <!-- whackiest:section:project-structure:end -->
 
 <!-- whackiest:section:recent-activity:start -->
@@ -177,11 +181,11 @@ DICE-FINAL/
 
 Recent changes classified with wHACKiest commit prefixes:
 
+- **`whack`**: implement free-tier Render, Supabase, and Playwright sidecar deployment architecture; add free-tier Google AI Studio Gemini provider; add saved research sessions list with read-only reopen
+- **`scribble`**: update personalized README [skip ci]; update personalized README [skip ci]
 - **`unbreak`**: resolve merge conflicts with origin/main in voice recorder and orb hook; reject invalid job/agent transitions before mutating state and fix lost stop during source open; pin every research browser connection through a validating egress proxy
 - **`checkpoint`**: align Gemini provider test model with gemini-3.8-flash
 - **`tune`**: default Gemini provider to gemini-flash-lite-latest for free tier; reduce voice listening startup latency with warm mic stream
-- **`whack`**: add free-tier Google AI Studio Gemini provider; add saved research sessions list with read-only reopen; expand CI to test DICE frontend, backend, research engine and Tauri
-- **`scribble`**: update personalized README [skip ci]; update personalized README [skip ci]
 <!-- whackiest:section:recent-activity:end -->
 
 ## Development
