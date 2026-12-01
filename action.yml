@@ -1,0 +1,128 @@
+name: 'wHACKiest Personalized README Generator'
+description: 'Automatically analyzes a repository and generates a domain-tailored, non-destructive README.md using zero external dependencies.'
+branding:
+  icon: 'book-open'
+  color: 'purple'
+
+inputs:
+  repo-path:
+    description: 'Path to the target repository root.'
+    required: false
+    default: '.'
+  readme-path:
+    description: 'Path to the README file to update (relative to repo-path or absolute).'
+    required: false
+    default: 'README.md'
+  problem-statement-file:
+    description: 'Optional path to a hackathon problem statement Markdown file.'
+    required: false
+    default: ''
+  problem-statement:
+    description: 'Optional inline problem statement text.'
+    required: false
+    default: ''
+  use-llm:
+    description: 'Enable optional LLM prose enrichment when an API key is configured in env.'
+    required: false
+    default: 'true'
+  commit-changes:
+    description: 'Commit and push the updated README.md back to the repository.'
+    required: false
+    default: 'false'
+  commit-message:
+    description: 'Commit message used when commit-changes is true.'
+    required: false
+    default: 'scribble: update personalized README [skip ci]'
+  dry-run:
+    description: 'Preview README generation without writing or committing changes.'
+    required: false
+    default: 'false'
+
+outputs:
+  changed:
+    description: 'Whether the README content changed ("true" or "false").'
+    value: ${{ steps.generate.outputs.changed }}
+  category:
+    description: 'Detected primary project category (e.g., ai_ml, fintech, web_app, dev_tool).'
+    value: ${{ steps.generate.outputs.category }}
+  readme-path:
+    description: 'Resolved path to the target README.md file.'
+    value: ${{ steps.generate.outputs.readme_path }}
+
+runs:
+  using: 'composite'
+  steps:
+    - name: Generate personalized README
+      id: generate
+      shell: bash
+      env:
+        ACTION_PATH: ${{ github.action_path }}
+        INPUT_REPO_PATH: ${{ inputs.repo-path }}
+        INPUT_README_PATH: ${{ inputs.readme-path }}
+        INPUT_PROBLEM_FILE: ${{ inputs.problem-statement-file }}
+        INPUT_PROBLEM_TEXT: ${{ inputs.problem-statement }}
+        INPUT_USE_LLM: ${{ inputs.use-llm }}
+        INPUT_DRY_RUN: ${{ inputs.dry-run }}
+      run: |
+        set -euo pipefail
+        PYTHON_BIN="$(command -v python3 || command -v python)"
+        export PYTHONPATH="${ACTION_PATH}${PYTHONPATH:+:${PYTHONPATH}}"
+        "$PYTHON_BIN" - <<'PY'
+        import os
+        from pathlib import Path
+        from whackiest.readme_generator import generate_readme
+
+        repo_root = Path(os.environ.get("INPUT_REPO_PATH", ".")).resolve()
+        readme_raw = os.environ.get("INPUT_README_PATH", "README.md").strip()
+        readme_path = Path(readme_raw) if readme_raw else None
+
+        problem_file_raw = os.environ.get("INPUT_PROBLEM_FILE", "").strip()
+        problem_file = Path(problem_file_raw) if problem_file_raw else None
+
+        problem_text_raw = os.environ.get("INPUT_PROBLEM_TEXT", "").strip()
+        problem_text = problem_text_raw if problem_text_raw else None
+
+        use_llm = os.environ.get("INPUT_USE_LLM", "true").strip().lower() in ("1", "true", "yes", "on")
+        dry_run = os.environ.get("INPUT_DRY_RUN", "false").strip().lower() in ("1", "true", "yes", "on")
+
+        result = generate_readme(
+            repo_root=repo_root,
+            readme_path=readme_path,
+            problem_statement_file=problem_file,
+            problem_statement_text=problem_text,
+            use_llm=use_llm,
+            write=not dry_run,
+        )
+
+        print(f"Detected project category: {result.profile.primary_category} (confidence: {result.profile.category_confidence:.2f})")
+        print(f"Generated sections: {', '.join(result.generated_sections) or 'none'}")
+        print(f"Preserved sections: {', '.join(result.preserved_sections) or 'none'}")
+        print(f"README changed: {result.changed} (dry_run={dry_run})")
+
+        github_output = os.environ.get("GITHUB_OUTPUT")
+        if github_output:
+            with open(github_output, "a", encoding="utf-8") as out:
+                out.write(f"changed={'true' if result.changed else 'false'}\n")
+                out.write(f"category={result.profile.primary_category}\n")
+                out.write(f"readme_path={result.output_path.as_posix()}\n")
+        PY
+
+    - name: Commit updated README
+      if: inputs.commit-changes == 'true' && inputs.dry-run != 'true' && steps.generate.outputs.changed == 'true'
+      shell: bash
+      env:
+        INPUT_REPO_PATH: ${{ inputs.repo-path }}
+        INPUT_COMMIT_MESSAGE: ${{ inputs.commit-message }}
+        TARGET_README: ${{ steps.generate.outputs.readme_path }}
+      run: |
+        set -euo pipefail
+        cd "$INPUT_REPO_PATH"
+        git config user.name "github-actions[bot]"
+        git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+        git add "$TARGET_README"
+        if ! git diff --cached --quiet; then
+          git commit --no-verify -m "$INPUT_COMMIT_MESSAGE"
+          git push
+        else
+          echo "No staged README changes to commit."
+        fi

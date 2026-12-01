@@ -1,0 +1,16 @@
+- id: whackiest-classify
+  name: wHACKiest Intelligent Commit Classifier
+  description: "Analyzes staged Git diffs, classifies them into the 9 wHACKiest categories, and suggests a commit message."
+  entry: python -m whackiest.commit_classifier.hook_runner pre-commit
+  language: python
+  stages: [pre-commit]
+  pass_filenames: false
+  always_run: true
+
+- id: whackiest-validate
+  name: wHACKiest Commit Message Validator
+  description: "Validates that commit messages follow the `<prefix>: <description>` wHACKiest format."
+  entry: python -m whackiest.commit_classifier.hook_runner commit-msg
+  language: python
+  stages: [commit-msg]
+  pass_filenames: true

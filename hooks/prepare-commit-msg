@@ -1,0 +1,29 @@
+#!/usr/bin/env sh
+# whackiest-managed-hook
+# Git prepare-commit-msg hook for wHACKiest Intelligent Commit Classification.
+
+REPO_ROOT="$(git rev-parse --show-toplevel 2>/dev/null || pwd)"
+if [ -d "$REPO_ROOT/whackiest" ]; then
+  if [ -n "$PYTHONPATH" ]; then
+    case "$(uname -s 2>/dev/null || echo unknown)" in
+      MINGW*|MSYS*|CYGWIN*) PYTHONPATH="$REPO_ROOT;$PYTHONPATH" ;;
+      *) PYTHONPATH="$REPO_ROOT:$PYTHONPATH" ;;
+    esac
+  else
+    PYTHONPATH="$REPO_ROOT"
+  fi
+  export PYTHONPATH
+fi
+
+if [ -n "$WHACKIEST_PYTHON" ] && [ -x "$WHACKIEST_PYTHON" ]; then
+  PYTHON_BIN="$WHACKIEST_PYTHON"
+elif command -v python3 >/dev/null 2>&1; then
+  PYTHON_BIN="python3"
+elif command -v python >/dev/null 2>&1; then
+  PYTHON_BIN="python"
+else
+  echo "[wHACKiest] Error: Python interpreter not found in PATH." >&2
+  exit 1
+fi
+
+exec "$PYTHON_BIN" -m whackiest.commit_classifier.hook_runner prepare-commit-msg "$@"
