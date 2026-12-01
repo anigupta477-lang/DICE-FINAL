@@ -61,7 +61,7 @@ def create_app(
     else:
         llm_client = OllamaClient(cfg)
 
-    voice_ollama_client = llm_client if isinstance(llm_client, OllamaClient) else OllamaClient(cfg)
+    voice_ollama_client = llm_client if isinstance(llm_client, (OllamaClient, GeminiClient)) else OllamaClient(cfg)
     elevenlabs = elevenlabs_client or ElevenLabsClient(cfg)
     engine = research_engine or build_research_engine_adapter(cfg)
     logbook = WorkflowLogbook(cfg.dice_logbook_path)

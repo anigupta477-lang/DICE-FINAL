@@ -27,7 +27,7 @@ class Settings(BaseSettings):
     dice_synthesis_enabled: bool = False
     dice_research_engine_mode: Literal["real", "mock"] = "real"
     dice_research_engine_module: str = "research:run_research"
-    dice_llm_provider: Literal["ollama", "bedrock", "gemini"] = "ollama"
+    dice_llm_provider: Literal["ollama", "bedrock", "gemini"] = "gemini"
     dice_env: Literal["development", "production"] = "development"
     dice_storage_backend: Literal["file", "postgres", "supabase"] = "file"
     dice_browser_mode: Literal["local", "remote"] = "local"

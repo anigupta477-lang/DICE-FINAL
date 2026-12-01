@@ -133,3 +133,58 @@ def test_health_endpoint_supports_gemini_provider() -> None:
             resp = client.get("/health")
             assert resp.status_code == 503
             assert resp.json()["status"] == "degraded"
+
+
+def test_default_llm_provider_is_gemini() -> None:
+    cfg = Settings(_env_file=None)
+    assert cfg.dice_llm_provider == "gemini"
+
+
+async def test_gemini_chat_text_omits_json_mime_type() -> None:
+    import json as _json
+
+    with respx.mock(assert_all_called=True) as mock:
+        route = mock.post(
+            "https://generativelanguage.googleapis.com/v1beta/models/gemini-3.8-flash:generateContent"
+        ).mock(
+            return_value=httpx.Response(
+                200,
+                json={
+                    "candidates": [
+                        {"content": {"parts": [{"text": "  Spoken summary answer.  "}]}}
+                    ]
+                },
+            )
+        )
+        client = GeminiClient(_gemini_settings())
+        try:
+            res = await client.chat_text(system_prompt="Be concise", user_prompt="Explain")
+            assert res == "Spoken summary answer."
+            sent_body = _json.loads(route.calls[0].request.content)
+            assert "responseMimeType" not in sent_body["generationConfig"]
+        finally:
+            await client.close()
+
+
+def test_voice_explain_uses_gemini_client() -> None:
+    with respx.mock(assert_all_called=True) as mock:
+        mock.post(
+            "https://generativelanguage.googleapis.com/v1beta/models/gemini-3.8-flash:generateContent"
+        ).mock(
+            return_value=httpx.Response(
+                200,
+                json={
+                    "candidates": [
+                        {"content": {"parts": [{"text": "Gemini explains this clearly."}]}}
+                    ]
+                },
+            )
+        )
+        app = create_app(settings=_gemini_settings())
+        assert isinstance(app.state.voice_ollama_client, GeminiClient)
+        with TestClient(app) as client:
+            resp = client.post("/api/voice/explain", json={"prompt": "Explain this"})
+            assert resp.status_code == 200
+            body = resp.json()
+            assert body["available"] is True
+            assert body["text"] == "Gemini explains this clearly."
