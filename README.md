@@ -72,7 +72,7 @@ npm test
 
 | Layer | Technologies |
 | --- | --- |
-| **Languages** | Python (66 files), TypeScript (15 files), Rust (6 files), YAML (4 files), CSS (3 files) |
+| **Languages** | Python (68 files), TypeScript (16 files), Rust (7 files), YAML (4 files), CSS (3 files) |
 | **Frameworks** | FastAPI, Pydantic, React, Vite |
 | **Libraries** | pytest |
 | **Tooling & CI** | GitHub Actions, pre-commit, Git Hooks |
@@ -176,9 +176,10 @@ DICE-FINAL/
 
 Recent changes classified with wHACKiest commit prefixes:
 
+- **`whack`**: increase Ollama timeout, add workflow logbook and implicit state machines; connect Orb and Sidebar to backend WebSocket with requestId filtering; add Tauri backend lifecycle management and cross-window IPC
+- **`checkpoint`**: add connection, IPC, requestId, and workflow integration tests
+- **`scribble`**: update personalized README [skip ci]; update personalized README [skip ci]; update personalized README [skip ci]
 - **`unbreak`**: propagate structured research errors and align backend integration config
-- **`whack`**: implement complete research engine package with Tavily and Playwright; add Phase 0 backend contract docs and Phase 1 FastAPI backend; implement compact white sidebar and research UI modules
-- **`scribble`**: update personalized README [skip ci]; update personalized README [skip ci]; record approvals and verify tavily api in research contract
 <!-- whackiest:section:recent-activity:end -->
 
 ## Development
