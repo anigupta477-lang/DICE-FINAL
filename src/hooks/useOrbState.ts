@@ -87,6 +87,26 @@ export interface UseOrbStateResult {
   disconnectBackend: () => void;
 }
 
+export function formatResearchCompletedSpeech(payload: {
+  passed?: boolean;
+  validationStatus?: string;
+  validationIssues?: string[];
+}): string {
+  const passed =
+    payload.passed === true ||
+    (payload.passed !== false && payload.validationStatus === 'passed');
+  if (passed) {
+    return 'Research complete. All sources reviewed and validation passed.';
+  }
+  const issueCount = payload.validationIssues?.length ?? 0;
+  if (issueCount > 0) {
+    return `Research complete, but validation failed with ${issueCount} ${
+      issueCount === 1 ? 'issue' : 'issues'
+    }. Please review the flagged items.`;
+  }
+  return 'Research complete, but validation failed. Please review the flagged issues.';
+}
+
 export function useOrbState(options: UseOrbStateOptions = {}): UseOrbStateResult {
   const {
     role = 'orb',
@@ -307,7 +327,7 @@ export function useOrbState(options: UseOrbStateOptions = {}): UseOrbStateResult
       } else if (event.type === 'research.completed') {
         if (!voiceRequestIdsRef.current.has(event.payload.requestId)) return;
         voiceRequestIdsRef.current.delete(event.payload.requestId);
-        void speakText('Research complete. All sources reviewed.');
+        void speakText(formatResearchCompletedSpeech(event.payload));
       } else if (event.type === 'research.failed') {
         if (!voiceRequestIdsRef.current.has(event.payload.requestId)) return;
         voiceRequestIdsRef.current.delete(event.payload.requestId);
