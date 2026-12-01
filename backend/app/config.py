@@ -27,7 +27,7 @@ class Settings(BaseSettings):
     dice_synthesis_enabled: bool = False
     dice_research_engine_mode: Literal["real", "mock"] = "real"
     dice_research_engine_module: str = "research:run_research"
-    dice_llm_provider: Literal["ollama", "bedrock"] = "ollama"
+    dice_llm_provider: Literal["ollama", "bedrock", "gemini"] = "ollama"
 
     ollama_base_url: str = "http://127.0.0.1:11434"
     ollama_model: str = ""
@@ -50,6 +50,14 @@ class Settings(BaseSettings):
     bedrock_max_tokens: int = Field(default=2048, ge=256, le=8192)
     bedrock_temperature: float = Field(default=0.2, ge=0.0, le=1.0)
     bedrock_timeout_seconds: float = Field(default=60.0, gt=0)
+
+    gemini_api_key: str = ""
+    gemini_model: str = "gemini-flash-lite-latest"
+    gemini_synthesis_model: str = ""
+    gemini_gatekeeper_model: str = ""
+    gemini_max_output_tokens: int = Field(default=2048, ge=256, le=8192)
+    gemini_temperature: float = Field(default=0.2, ge=0.0, le=2.0)
+    gemini_timeout_seconds: float = Field(default=60.0, gt=0)
 
     elevenlabs_api_key: str = ""
     elevenlabs_voice_id: str = ""
@@ -74,6 +82,8 @@ class Settings(BaseSettings):
         """Model used by the Synthesis Agent."""
         if self.dice_llm_provider == "bedrock":
             return self.bedrock_synthesis_model.strip() or self.bedrock_model.strip()
+        if self.dice_llm_provider == "gemini":
+            return self.gemini_synthesis_model.strip() or self.gemini_model.strip()
         return self.ollama_synthesis_model.strip() or self.ollama_model.strip()
 
     @property
@@ -81,6 +91,8 @@ class Settings(BaseSettings):
         """Model used by the Gatekeeper Agent."""
         if self.dice_llm_provider == "bedrock":
             return self.bedrock_gatekeeper_model.strip() or self.bedrock_model.strip()
+        if self.dice_llm_provider == "gemini":
+            return self.gemini_gatekeeper_model.strip() or self.gemini_model.strip()
         return self.ollama_gatekeeper_model.strip() or self.ollama_model.strip()
 
 

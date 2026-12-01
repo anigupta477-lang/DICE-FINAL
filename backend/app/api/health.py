@@ -44,6 +44,7 @@ async def health_check(request: Request) -> JSONResponse:
         "provider": settings.dice_llm_provider,
         "ollama": provider_payload,
         **({"bedrock": provider_payload} if settings.dice_llm_provider == "bedrock" else {}),
+        **({"gemini": provider_payload} if settings.dice_llm_provider == "gemini" else {}),
         "activeJobId": job_manager.active_job_id,
         "timestamp": utc_now_iso(),
     }

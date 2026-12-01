@@ -65,6 +65,53 @@ describe('AudioRecorder', () => {
     const recorder = new AudioRecorder();
     await expect(recorder.stop()).rejects.toBeInstanceOf(AudioRecorderError);
   });
+
+  it('reuses a warm stream across consecutive recordings and stops tracks on dispose()', async () => {
+    const track = { enabled: true, readyState: 'live', stop: vi.fn() };
+    const getUserMedia = vi.fn(async () => ({
+      getTracks: () => [track],
+    }));
+
+    const recorder = new AudioRecorder({
+      keepWarmMs: 5000,
+      getUserMedia,
+      isTypeSupported: (mime) => mime === 'audio/webm',
+      createMediaRecorder: (): MediaRecorderLike => ({
+        state: 'inactive',
+        mimeType: 'audio/webm',
+        ondataavailable: null,
+        onstop: null,
+        onerror: null,
+        start() {
+          (this as { state: string }).state = 'recording';
+          this.ondataavailable?.({ data: new Blob(['chunk'], { type: 'audio/webm' }) });
+        },
+        stop() {
+          (this as { state: string }).state = 'inactive';
+          this.onstop?.();
+        },
+      }),
+    });
+
+    await recorder.warmUp();
+    expect(getUserMedia).toHaveBeenCalledTimes(1);
+    expect(track.enabled).toBe(false);
+    expect(track.stop).not.toHaveBeenCalled();
+
+    await recorder.start();
+    expect(getUserMedia).toHaveBeenCalledTimes(1);
+    expect(track.enabled).toBe(true);
+    await recorder.stop();
+    expect(track.enabled).toBe(false);
+    expect(track.stop).not.toHaveBeenCalled();
+
+    await recorder.start();
+    expect(getUserMedia).toHaveBeenCalledTimes(1);
+    await recorder.stop();
+
+    recorder.dispose();
+    expect(track.stop).toHaveBeenCalledTimes(1);
+  });
 });
 
 describe('VoiceAudioPlayer', () => {

@@ -121,7 +121,9 @@ export function useOrbState(options: UseOrbStateOptions = {}): UseOrbStateResult
         : new VoiceClient({ baseUrl: deriveHttpUrlFromWs(wsUrl) });
     }
     if (!audioRecorderRef.current) {
-      audioRecorderRef.current = audioRecorderFactory ? audioRecorderFactory() : new AudioRecorder();
+      audioRecorderRef.current = audioRecorderFactory
+        ? audioRecorderFactory()
+        : new AudioRecorder({ keepWarmMs: 60_000 });
     }
     if (!audioPlayerRef.current) {
       audioPlayerRef.current = audioPlayerFactory ? audioPlayerFactory() : new VoiceAudioPlayer();
@@ -439,6 +441,10 @@ export function useOrbState(options: UseOrbStateOptions = {}): UseOrbStateResult
     }
 
     if (role === 'orb') {
+      if (typeof navigator !== 'undefined' && navigator.mediaDevices) {
+        void audioRecorderRef.current?.warmUp();
+      }
+
       void onVoiceToggle(() => {
         if (active) {
           toggleVoiceCapture();
@@ -596,6 +602,7 @@ export function useOrbState(options: UseOrbStateOptions = {}): UseOrbStateResult
       unsubEvent?.();
       client?.disconnect();
       cancelVoiceSession();
+      audioRecorderRef.current?.dispose();
       if (ttsAbortRef.current) {
         ttsAbortRef.current.abort();
         ttsAbortRef.current = null;
