@@ -24,6 +24,8 @@ ErrorCode = Literal[
     "LOGIN_REQUIRED",
     "ROBOTS_DENIED",
     "NON_HTML",
+    "EMPTY_SELECTION",
+    "NO_ACTIVE_PAGE",
     "CANCELLED",
 ]
 
@@ -46,6 +48,8 @@ SAFE_MESSAGES: Final[dict[str, str]] = {
     "LOGIN_REQUIRED": "Source requires authentication or login.",
     "ROBOTS_DENIED": "Source disallows automated access via robots.txt.",
     "NON_HTML": "Source did not return an HTML document.",
+    "EMPTY_SELECTION": "No text is currently selected in the browser.",
+    "NO_ACTIVE_PAGE": "No active browser page is open for review.",
     "CANCELLED": "Research task was cancelled.",
 }
 

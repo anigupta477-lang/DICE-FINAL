@@ -5,15 +5,14 @@ export interface ResearchProgressProps {
 }
 
 export function ResearchProgress({ research }: ResearchProgressProps) {
-  const { totalSources, processedSources, synthesisProgress, state, currentStep, sources } = research;
-  const completedCount = sources.filter((s) => s.status === 'completed').length;
+  const { totalSources, processedSources, state, currentStep, sources, highlights, notes } =
+    research;
+  const reviewedCount = sources.filter((s) => s.status === 'reviewed').length;
   const failedCount = sources.filter((s) => s.status === 'failed').length;
 
   let percent = 0;
   if (state === 'completed') {
     percent = 100;
-  } else if (state === 'synthesis_running' || state === 'validation_running') {
-    percent = Math.max(0, Math.min(100, synthesisProgress));
   } else if (totalSources > 0) {
     percent = Math.round((processedSources / totalSources) * 100);
   }
@@ -21,17 +20,11 @@ export function ResearchProgress({ research }: ResearchProgressProps) {
   return (
     <section className="dice-section" aria-label="Research progress">
       <div className="dice-section-header">
-        <span className="dice-section-title">Sources</span>
+        <span className="dice-section-title">Progress</span>
         <span className="dice-progress-count">
-          {completedCount > 0 || failedCount > 0 ? (
-            <>
-              {processedSources} / {totalSources}
-              {failedCount > 0 && (
-                <span className="dice-progress-failed"> · {failedCount} failed</span>
-              )}
-            </>
-          ) : (
-            `${processedSources} / ${totalSources}`
+          {processedSources} / {totalSources}
+          {failedCount > 0 && (
+            <span className="dice-progress-failed"> · {failedCount} failed</span>
           )}
         </span>
       </div>
@@ -47,6 +40,15 @@ export function ResearchProgress({ research }: ResearchProgressProps) {
           className={`dice-progress-fill${state === 'failed' ? ' dice-progress-fill--error' : ''}`}
           style={{ width: `${percent}%` }}
         />
+      </div>
+      <div className="dice-live-counts" aria-label="Live session counts">
+        <span>{totalSources} discovered</span>
+        <span>·</span>
+        <span>{reviewedCount} reviewed</span>
+        <span>·</span>
+        <span>{highlights.length} highlights</span>
+        <span>·</span>
+        <span>{notes.length} notes</span>
       </div>
       {currentStep && (
         <p className="dice-progress-step" title={currentStep}>

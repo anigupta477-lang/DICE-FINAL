@@ -23,6 +23,8 @@ class Settings(BaseSettings):
     dice_max_sources: int = Field(default=6, ge=1, le=6)
     dice_log_level: str = "INFO"
     dice_logbook_path: str = "logs/workflow_logbook.jsonl"
+    dice_sessions_dir: str = "data/sessions"
+    dice_synthesis_enabled: bool = False
     dice_research_engine_mode: Literal["real", "mock"] = "real"
     dice_research_engine_module: str = "research:run_research"
     dice_llm_provider: Literal["ollama", "bedrock"] = "ollama"

@@ -140,31 +140,60 @@ describe('ResearchClient', () => {
     expect(client.getStatus()).toBe('connected');
 
     expect(client.submitResearch('req-1', 'hello', 'voice')).toBe(true);
+    expect(client.saveHighlight('req-1', 's1')).toBe(true);
+    expect(client.addNote('req-1', 's1', 'Check section 2', 'h1')).toBe(true);
+    expect(client.nextSource('req-1')).toBe(true);
+    expect(client.skipSource('req-1')).toBe(true);
     expect(client.stopResearch('req-1')).toBe(true);
-    expect(client.resumeResearch('req-1')).toBe(true);
+    expect(client.requestState('req-1')).toBe(true);
 
-    expect(sockets[0].sent).toHaveLength(3);
+    expect(sockets[0].sent).toHaveLength(7);
     expect(JSON.parse(sockets[0].sent[0])).toEqual({
       type: 'submit_research',
       payload: { requestId: 'req-1', query: 'hello', mode: 'voice' },
     });
     expect(JSON.parse(sockets[0].sent[1])).toEqual({
+      type: 'save_highlight',
+      payload: { requestId: 'req-1', sourceId: 's1' },
+    });
+    expect(JSON.parse(sockets[0].sent[2])).toEqual({
+      type: 'add_note',
+      payload: { requestId: 'req-1', sourceId: 's1', text: 'Check section 2', highlightId: 'h1' },
+    });
+    expect(JSON.parse(sockets[0].sent[3])).toEqual({
+      type: 'next_source',
+      payload: { requestId: 'req-1' },
+    });
+    expect(JSON.parse(sockets[0].sent[4])).toEqual({
+      type: 'skip_source',
+      payload: { requestId: 'req-1' },
+    });
+    expect(JSON.parse(sockets[0].sent[5])).toEqual({
       type: 'stop_research',
       payload: { requestId: 'req-1' },
     });
-    expect(JSON.parse(sockets[0].sent[2])).toEqual({
-      type: 'resume_research',
+    expect(JSON.parse(sockets[0].sent[6])).toEqual({
+      type: 'request_state',
       payload: { requestId: 'req-1' },
     });
 
     sockets[0].triggerMessage(
       JSON.stringify({
-        type: 'research.stopped',
+        type: 'research.cancelled',
         payload: { requestId: 'req-1', timestamp: '2026-12-01T12:00:00Z' },
       }),
     );
     expect(events).toHaveLength(1);
-    expect(events[0].type).toBe('research.stopped');
+    expect(events[0].type).toBe('research.cancelled');
+
+    sockets[0].triggerMessage(
+      JSON.stringify({
+        type: 'research.stopped',
+        payload: { requestId: 'req-1', timestamp: '2026-12-01T12:00:01Z' },
+      }),
+    );
+    expect(events).toHaveLength(2);
+    expect(events[1].type).toBe('research.cancelled');
 
     client.disconnect();
     expect(client.getStatus()).toBe('disconnected');
@@ -287,7 +316,7 @@ describe('ResearchClient', () => {
     sockets[0].triggerOpen();
     expect(client.ping()).toBe(true);
     expect(sockets[0].sent).toHaveLength(1);
-    expect(JSON.parse(sockets[0].sent[0])).toEqual({ type: 'ping' });
+    expect(JSON.parse(sockets[0].sent[0])).toEqual({ type: 'ping', payload: {} });
   });
 });
 

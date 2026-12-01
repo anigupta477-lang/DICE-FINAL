@@ -103,7 +103,7 @@ async def test_bedrock_chat_json_supports_cancellation() -> None:
 def test_health_endpoint_supports_bedrock_provider() -> None:
     mock_sts = MagicMock()
     mock_sts.get_caller_identity.return_value = {"Account": "123456789012"}
-    cfg = _bedrock_settings()
+    cfg = _bedrock_settings().model_copy(update={"dice_synthesis_enabled": True})
     bedrock_client = BedrockClient(cfg, sts_client=mock_sts)
     app = create_app(settings=cfg, ollama_client=bedrock_client)  # type: ignore[arg-type]
     with TestClient(app) as client:

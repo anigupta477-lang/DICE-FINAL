@@ -110,10 +110,52 @@ class CitationItem(BaseModel):
     """Frontend-compatible citation item."""
 
     id: str
+    sourceId: str | None = None
     title: str
     url: str
     domain: str | None = None
     quote: str | None = None
+
+
+SourceStatus = Literal["queued", "reviewing", "reviewed", "skipped", "failed"]
+
+
+class SourceItem(BaseModel):
+    """Candidate source in the human-in-the-loop review queue."""
+
+    id: str
+    url: str
+    title: str
+    domain: str | None = None
+    order: int
+    status: SourceStatus = "queued"
+    error: str | None = None
+
+
+class HighlightItem(BaseModel):
+    """Verbatim passage highlighted by the user in the active browser."""
+
+    id: str
+    requestId: str
+    sourceId: str
+    sourceTitle: str
+    sourceUrl: str
+    passage: str
+    capturedAt: str
+    start_offset: int | None = Field(default=None, exclude=True)
+    end_offset: int | None = Field(default=None, exclude=True)
+    heading_path: str | list[str] | None = Field(default=None, exclude=True)
+
+
+class NoteItem(BaseModel):
+    """Personal user note attached to a source and optionally linked to a highlight."""
+
+    id: str
+    requestId: str
+    sourceId: str
+    highlightId: str | None = None
+    text: str
+    createdAt: str
 
 
 class SynthesisResult(BaseModel):

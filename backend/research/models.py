@@ -47,13 +47,36 @@ class FetchedPage:
     title: str | None = None
 
 
+@dataclass(frozen=True, slots=True)
+class OpenedPage:
+    """Metadata for a single active page opened for human-in-the-loop review."""
+
+    requested_url: str
+    final_url: str
+    title: str | None = None
+    status_code: int | None = None
+
+
+@dataclass(frozen=True, slots=True)
+class CapturedSelection:
+    """Verbatim user selection captured from the active browser page."""
+
+    passage: str
+    start_offset: int | None = None
+    end_offset: int | None = None
+    heading_path: list[str] | None = None
+    highlight_method: str | None = None
+
+
 __all__ = [
+    "CapturedSelection",
     "CitationMetadata",
     "DiscoveredSource",
     "DiscoveryCandidate",
     "EvidenceItem",
     "ExtractedPassage",
     "FetchedPage",
+    "OpenedPage",
     "ProcessedSource",
     "ProcessingError",
     "ResearchEngineResult",

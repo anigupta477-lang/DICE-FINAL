@@ -1,327 +1,155 @@
-"""Tests for ResearchCoordinator error propagation, secret redaction, and partial results."""
+"""Tests for ResearchCoordinator error handling, secret redaction, and single-source failure."""
 
 from __future__ import annotations
 
 import asyncio
+from pathlib import Path
 from typing import Any
 
-import pytest
-
+from app.adapters.research_engine import (
+    CapturedSelectionResult,
+    OpenedSourceResult,
+    ResearchEngineError,
+    SourceOpenError,
+)
+from app.agents.gatekeeper.agent import GatekeeperAgent
 from app.config import Settings
 from app.models.jobs import JobRecord
-from app.models.research import (
-    CitationItem,
-    CitationMetadata,
-    DiscoveredSource,
-    EvidenceItem,
-    FindingItem,
-    GatekeeperResult,
-    ProcessedSource,
-    ProcessingError,
-    ResearchEngineResult,
-    SynthesisResult,
-)
+from app.models.research import DiscoveredSource
 from app.orchestration.coordinator import ResearchCoordinator
+from app.storage.session_store import SessionStore
 
 
-class _StubEngine:
-    def __init__(self, result: ResearchEngineResult | None = None, exc: Exception | None = None) -> None:
-        self._result = result
+class _FailingDiscoveryEngine:
+    def __init__(self, exc: Exception) -> None:
         self._exc = exc
 
-    async def run(self, query: str, **kwargs: Any) -> ResearchEngineResult:
-        if self._exc is not None:
-            raise self._exc
-        assert self._result is not None
-        return self._result
+    async def discover_sources(self, query: str, **kwargs: Any) -> list[DiscoveredSource]:
+        raise self._exc
+
+    async def open_browser_session(self) -> Any:
+        raise AssertionError("Should not open browser when discovery fails")
 
 
-class _StubSynthesis:
-    def __init__(self, result: SynthesisResult | None = None) -> None:
-        self.called = False
-        self._result = result
+class _SingleSourceFailBrowser:
+    def __init__(self) -> None:
+        self.opened_urls: list[str] = []
+        self.closed = False
 
-    async def synthesize(self, **kwargs: Any) -> SynthesisResult:
-        self.called = True
-        assert self._result is not None
-        return self._result
+    async def open_source(
+        self, url: str, *, cancel_event: asyncio.Event | None = None
+    ) -> OpenedSourceResult:
+        self.opened_urls.append(url)
+        if "broken.example.org" in url:
+            raise SourceOpenError("TIMEOUT: Navigation timed out for https://broken.example.org")
+        return OpenedSourceResult(requested_url=url, final_url=url, title="Healthy Page", status_code=200)
 
+    async def capture_selection(self) -> CapturedSelectionResult:
+        return CapturedSelectionResult(passage="Healthy verbatim quote.")
 
-class _StubGatekeeper:
-    def __init__(self, result: GatekeeperResult | None = None) -> None:
-        self.called = False
-        self._result = result
-
-    async def validate(self, **kwargs: Any) -> GatekeeperResult:
-        self.called = True
-        assert self._result is not None
-        return self._result
+    async def close(self) -> None:
+        self.closed = True
 
 
-@pytest.mark.parametrize(
-    ("stage", "error_message"),
-    [
-        ("discovery", "DISCOVERY_QUOTA_EXHAUSTED: Tavily quota exceeded."),
-        ("discovery", "DISCOVERY_NOT_CONFIGURED: TAVILY_API_KEY is missing."),
-        ("browser", "BROWSER_LAUNCH_FAILED: Chromium failed to launch."),
-    ],
-)
-async def test_failed_engine_propagates_safe_error_message(
-    test_settings: Settings,
-    stage: str,
-    error_message: str,
-) -> None:
-    events: list[dict[str, Any]] = []
+class _PartialSourceEngine:
+    def __init__(self, browser: _SingleSourceFailBrowser) -> None:
+        self._browser = browser
 
-    async def broadcast(event: dict[str, Any]) -> None:
-        events.append(event)
-
-    engine_result = ResearchEngineResult(
-        query="test query",
-        processing_errors=[ProcessingError(stage=stage, message=error_message)],
-        completion_status="failed",
-    )
-    synthesis = _StubSynthesis()
-    gatekeeper = _StubGatekeeper()
-    coordinator = ResearchCoordinator(
-        settings=test_settings,
-        research_engine=_StubEngine(result=engine_result),  # type: ignore[arg-type]
-        synthesis_agent=synthesis,  # type: ignore[arg-type]
-        gatekeeper_agent=gatekeeper,  # type: ignore[arg-type]
-        broadcast=broadcast,
-    )
-    job = JobRecord(request_id="req-fail-1", query="test query")
-
-    await coordinator.run(job)
-
-    assert job.state == "failed"
-    assert job.error == error_message
-    assert not synthesis.called
-    assert not gatekeeper.called
-
-    scout_errors = [
-        ev
-        for ev in events
-        if ev["type"] == "agent.status"
-        and ev["payload"]["agentId"] == "scout_swarm"
-        and ev["payload"]["status"] == "error"
-    ]
-    assert len(scout_errors) == 1
-    assert scout_errors[0]["payload"]["detail"] == error_message
-
-    failed_events = [ev for ev in events if ev["type"] == "research.failed"]
-    assert len(failed_events) == 1
-    assert failed_events[0]["payload"]["error"] == error_message
-
-
-async def test_failed_engine_prefers_fatal_stages_deduplicates_and_sanitizes(
-    test_settings: Settings,
-) -> None:
-    events: list[dict[str, Any]] = []
-
-    async def broadcast(event: dict[str, Any]) -> None:
-        events.append(event)
-
-    engine_result = ResearchEngineResult(
-        query="test query",
-        processing_errors=[
-            ProcessingError(source_id="src-1", stage="extraction", message="Timed out"),
-            ProcessingError(
-                stage="discovery",
-                message="DISCOVERY_AUTH_ERROR: rejected tvly-dev-secretkey123",
-            ),
-            ProcessingError(
-                stage="discovery",
-                message="DISCOVERY_AUTH_ERROR: rejected tvly-dev-secretkey123",
-            ),
-        ],
-        completion_status="failed",
-    )
-    coordinator = ResearchCoordinator(
-        settings=test_settings,
-        research_engine=_StubEngine(result=engine_result),  # type: ignore[arg-type]
-        synthesis_agent=_StubSynthesis(),  # type: ignore[arg-type]
-        gatekeeper_agent=_StubGatekeeper(),  # type: ignore[arg-type]
-        broadcast=broadcast,
-    )
-    job = JobRecord(request_id="req-fail-2", query="test query")
-
-    await coordinator.run(job)
-
-    expected = "DISCOVERY_AUTH_ERROR: rejected tvly-[REDACTED]"
-    assert job.error == expected
-    assert "tvly-dev-secretkey123" not in (job.error or "")
-    assert "Timed out" not in (job.error or "")
-
-
-async def test_failed_engine_empty_errors_uses_fallback(test_settings: Settings) -> None:
-    events: list[dict[str, Any]] = []
-
-    async def broadcast(event: dict[str, Any]) -> None:
-        events.append(event)
-
-    engine_result = ResearchEngineResult(
-        query="test query",
-        processing_errors=[],
-        completion_status="failed",
-    )
-    coordinator = ResearchCoordinator(
-        settings=test_settings,
-        research_engine=_StubEngine(result=engine_result),  # type: ignore[arg-type]
-        synthesis_agent=_StubSynthesis(),  # type: ignore[arg-type]
-        gatekeeper_agent=_StubGatekeeper(),  # type: ignore[arg-type]
-        broadcast=broadcast,
-    )
-    job = JobRecord(request_id="req-fail-3", query="test query")
-
-    await coordinator.run(job)
-
-    assert job.state == "failed"
-    assert job.error == "Research engine failed to extract usable sources."
-
-
-async def test_unexpected_exception_redacts_secrets(test_settings: Settings) -> None:
-    events: list[dict[str, Any]] = []
-
-    async def broadcast(event: dict[str, Any]) -> None:
-        events.append(event)
-
-    exc = RuntimeError(
-        "Tavily request failed with key tvly-prod-abc123XYZ and header Authorization: Bearer sk-secret-token.99"
-    )
-    coordinator = ResearchCoordinator(
-        settings=test_settings,
-        research_engine=_StubEngine(exc=exc),  # type: ignore[arg-type]
-        synthesis_agent=_StubSynthesis(),  # type: ignore[arg-type]
-        gatekeeper_agent=_StubGatekeeper(),  # type: ignore[arg-type]
-        broadcast=broadcast,
-    )
-    job = JobRecord(request_id="req-exc-1", query="test query")
-
-    await coordinator.run(job)
-
-    assert job.state == "failed"
-    assert job.error is not None
-    assert "tvly-prod-abc123XYZ" not in job.error
-    assert "sk-secret-token.99" not in job.error
-    assert "tvly-[REDACTED]" in job.error
-    assert "Bearer [REDACTED]" in job.error
-
-    failed_events = [ev for ev in events if ev["type"] == "research.failed"]
-    assert len(failed_events) == 1
-    assert failed_events[0]["payload"]["error"] == job.error
-
-    agent_errors = [
-        ev
-        for ev in events
-        if ev["type"] == "agent.status" and ev["payload"]["status"] == "error"
-    ]
-    assert len(agent_errors) == 1
-    assert agent_errors[0]["payload"]["detail"] == job.error
-
-
-async def test_partial_completion_proceeds_to_synthesis_and_gatekeeper(
-    test_settings: Settings,
-) -> None:
-    events: list[dict[str, Any]] = []
-
-    async def broadcast(event: dict[str, Any]) -> None:
-        events.append(event)
-
-    engine_result = ResearchEngineResult(
-        query="How does Tauri v2 handle IPC?",
-        sources_discovered=[
-            DiscoveredSource(id="src-1", url="https://v2.tauri.app/ipc", title="Tauri IPC", domain="v2.tauri.app"),
-            DiscoveredSource(id="src-2", url="https://example.com/blocked", title="Blocked", domain="example.com"),
-        ],
-        sources_processed=[
-            ProcessedSource(
+    async def discover_sources(self, query: str, **kwargs: Any) -> list[DiscoveredSource]:
+        return [
+            DiscoveredSource(
                 id="src-1",
-                url="https://v2.tauri.app/ipc",
-                title="Tauri IPC",
-                domain="v2.tauri.app",
-                status="completed",
-                extracted_text="Tauri v2 uses AppHandle::emit for cross-window IPC.",
-                snippet="AppHandle::emit for cross-window IPC.",
+                url="https://broken.example.org/page",
+                title="Broken Source",
+                domain="broken.example.org",
             ),
-            ProcessedSource(
+            DiscoveredSource(
                 id="src-2",
-                url="https://example.com/blocked",
-                title="Blocked",
-                domain="example.com",
-                status="failed",
-                error="HTTP 403",
+                url="https://healthy.example.org/page",
+                title="Healthy Source",
+                domain="healthy.example.org",
             ),
-        ],
-        extracted_findings=["AppHandle::emit is used for cross-window IPC."],
-        evidence_references=[
-            EvidenceItem(
-                id="ev-1",
-                source_id="src-1",
-                excerpt="Tauri v2 uses AppHandle::emit for cross-window IPC.",
-            )
-        ],
-        citation_metadata=[
-            CitationMetadata(
-                id="cit-1",
-                source_id="src-1",
-                title="Tauri IPC",
-                url="https://v2.tauri.app/ipc",
-                domain="v2.tauri.app",
-                quote="AppHandle::emit for cross-window IPC.",
-            )
-        ],
-        processing_errors=[
-            ProcessingError(source_id="src-2", stage="extraction", message="HTTP 403"),
-        ],
-        completion_status="partial",
-    )
+        ]
 
-    synthesis = _StubSynthesis(
-        SynthesisResult(
-            final_answer="Tauri v2 uses AppHandle::emit for cross-window IPC.",
-            findings=[
-                FindingItem(
-                    id="find-1",
-                    title="IPC Emission",
-                    summary="AppHandle::emit broadcasts events.",
-                    confidence=0.9,
-                    source_ids=["src-1"],
-                )
-            ],
-            citations=[
-                CitationItem(
-                    id="cit-1",
-                    title="Tauri IPC",
-                    url="https://v2.tauri.app/ipc",
-                    domain="v2.tauri.app",
-                    quote="AppHandle::emit for cross-window IPC.",
-                )
-            ],
-        )
-    )
-    gatekeeper = _StubGatekeeper(
-        GatekeeperResult(
-            status="passed",
-            confidence=0.95,
-            notes="Verified against extracted evidence.",
-        )
-    )
+    async def open_browser_session(self) -> Any:
+        return self._browser
 
+
+async def test_discovery_failure_redacts_secrets_and_fails_cleanly(tmp_path: Path) -> None:
+    cfg = Settings(_env_file=None, dice_sessions_dir=str(tmp_path / "sessions"))
+    events: list[dict[str, Any]] = []
+
+    async def broadcast(ev: dict[str, Any]) -> None:
+        events.append(ev)
+
+    engine = _FailingDiscoveryEngine(
+        ResearchEngineError("Auth failed with tvly-supersecret123 and Bearer mytoken999")
+    )
     coordinator = ResearchCoordinator(
-        settings=test_settings,
-        research_engine=_StubEngine(result=engine_result),  # type: ignore[arg-type]
-        synthesis_agent=synthesis,  # type: ignore[arg-type]
-        gatekeeper_agent=gatekeeper,  # type: ignore[arg-type]
+        settings=cfg,
+        research_engine=engine,  # type: ignore[arg-type]
+        gatekeeper_agent=GatekeeperAgent(cfg, None),
         broadcast=broadcast,
+        session_store=SessionStore(tmp_path / "sessions"),
     )
-    job = JobRecord(request_id="req-partial-1", query="How does Tauri v2 handle IPC?")
+    job = JobRecord(request_id="req-err-1", query="test")
 
     await coordinator.run(job)
 
-    assert synthesis.called is True
-    assert gatekeeper.called is True
+    assert job.state == "failed"
+    assert "tvly-supersecret123" not in (job.error or "")
+    assert "mytoken999" not in (job.error or "")
+    assert "[REDACTED]" in (job.error or "")
+    failed_events = [e for e in events if e["type"] == "research.failed"]
+    assert len(failed_events) == 1
+
+
+async def test_single_source_open_failure_does_not_fail_session(tmp_path: Path) -> None:
+    cfg = Settings(_env_file=None, dice_sessions_dir=str(tmp_path / "sessions"))
+    store = SessionStore(tmp_path / "sessions")
+    events: list[dict[str, Any]] = []
+
+    async def broadcast(ev: dict[str, Any]) -> None:
+        events.append(ev)
+
+    browser = _SingleSourceFailBrowser()
+    coordinator = ResearchCoordinator(
+        settings=cfg,
+        research_engine=_PartialSourceEngine(browser),  # type: ignore[arg-type]
+        gatekeeper_agent=GatekeeperAgent(cfg, None),
+        broadcast=broadcast,
+        session_store=store,
+    )
+    job = JobRecord(request_id="req-partial-1", query="test")
+
+    task = asyncio.create_task(coordinator.run(job))
+    while job.state != "reviewing" or job.sources[0].status != "failed":
+        await asyncio.sleep(0.01)
+
+    # First source failed, but session is still reviewing and src-2 is still queued
+    assert job.state == "reviewing"
+    assert job.sources[0].status == "failed"
+    assert job.sources[1].status == "queued"
+    assert any(e["type"] == "source.failed" and e["payload"]["sourceId"] == "src-1" for e in events)
+
+    # Cannot capture highlight from failed source
+    err = await coordinator.handle_save_highlight(job)
+    assert err is not None
+    assert err["payload"]["code"] == "SOURCE_FAILED"
+
+    # Advance to src-2, capture highlight, and complete
+    await coordinator.handle_next_source(job)
+    assert job.sources[0].status == "failed"  # remains failed, not overwritten as reviewed
+    assert job.active_source_id == "src-2"
+    assert job.sources[1].status == "reviewing"
+
+    assert await coordinator.handle_save_highlight(job) is None
+    await coordinator.handle_next_source(job)
+    await task
+
     assert job.state == "completed"
-    completed_events = [ev for ev in events if ev["type"] == "research.completed"]
-    assert len(completed_events) == 1
-    assert completed_events[0]["payload"]["finalAnswer"] == "Tauri v2 uses AppHandle::emit for cross-window IPC."
+    assert job.sources[0].status == "failed"
+    assert job.sources[1].status == "reviewed"
+    assert len(job.highlights) == 1
+    assert job.highlights[0].sourceId == "src-2"
+    assert browser.closed is True

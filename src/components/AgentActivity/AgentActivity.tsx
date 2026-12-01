@@ -39,7 +39,7 @@ export function AgentActivity({ agents }: AgentActivityProps) {
                 )}
               </div>
               <span className={`dice-agent-badge dice-agent-badge--${agent.status}`}>
-                {STATUS_LABELS[agent.status]}
+                {agentId === 'synthesis' ? 'Disabled (V1)' : STATUS_LABELS[agent.status]}
               </span>
             </li>
           );

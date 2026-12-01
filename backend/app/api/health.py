@@ -16,6 +16,17 @@ async def health_check(request: Request) -> JSONResponse:
     llm_client = getattr(request.app.state, "llm_client", request.app.state.ollama_client)
     job_manager = request.app.state.job_manager
 
+    if not settings.dice_synthesis_enabled:
+        payload = {
+            "status": "healthy",
+            "service": "dice-backend",
+            "synthesisEnabled": False,
+            "provider": settings.dice_llm_provider,
+            "activeJobId": job_manager.active_job_id,
+            "timestamp": utc_now_iso(),
+        }
+        return JSONResponse(status_code=200, content=payload)
+
     llm_status = await llm_client.check_health()
     is_healthy = llm_status.reachable and llm_status.model_available
 
@@ -29,6 +40,7 @@ async def health_check(request: Request) -> JSONResponse:
     payload = {
         "status": "healthy" if is_healthy else "degraded",
         "service": "dice-backend",
+        "synthesisEnabled": True,
         "provider": settings.dice_llm_provider,
         "ollama": provider_payload,
         **({"bedrock": provider_payload} if settings.dice_llm_provider == "bedrock" else {}),

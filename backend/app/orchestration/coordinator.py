@@ -1,4 +1,4 @@
-"""Coordinates the 3-agent DICE pipeline: Scout Swarm -> Synthesis -> Gatekeeper."""
+"""Coordinates the Human-in-the-Loop DICE workflow: Discovery -> Interactive Review -> Gatekeeper."""
 
 from __future__ import annotations
 
@@ -8,7 +8,13 @@ import re
 from collections.abc import Awaitable, Callable
 from typing import Any
 
-from app.adapters.research_engine import ResearchEngineAdapter
+from app.adapters.research_engine import (
+    EmptySelectionError,
+    EngineCancelledError,
+    ResearchEngineAdapter,
+    ResearchEngineError,
+    SourceOpenError,
+)
 from app.agents.gatekeeper.agent import GatekeeperAgent
 from app.agents.synthesis.agent import SynthesisAgent
 from app.config import Settings
@@ -17,27 +23,32 @@ from app.models.events import (
     AgentStatus,
     ResearchState,
     make_agent_status,
+    make_error,
     make_gatekeeper_validation,
+    make_highlight_saved,
+    make_note_saved,
+    make_research_cancelled,
     make_research_completed,
     make_research_failed,
-    make_research_stopped,
-    make_source_completed,
-    make_source_discovered,
-    make_source_processing,
-    make_synthesis_progress,
+    make_source_active_changed,
+    make_source_failed,
+    make_source_queue_ready,
+    make_source_reviewed,
+    make_source_skipped,
+    make_sources_discovered,
     utc_now_iso,
 )
 from app.models.jobs import JobRecord
-from app.models.research import FindingItem, ProcessingError, ResearchProgressEvent
-from app.orchestration.lifecycle import AgentStateMachine, JobWorkflowStateMachine
+from app.models.research import CitationItem, HighlightItem, NoteItem, SourceItem
+from app.orchestration.lifecycle import JobWorkflowStateMachine
 from app.orchestration.logbook import WorkflowLogbook
+from app.storage.session_store import SessionStore
 
 logger = logging.getLogger(__name__)
 
 BroadcastFn = Callable[[dict[str, Any]], Awaitable[None]]
 
-_FATAL_ENGINE_STAGES = frozenset({"discovery", "browser", "validation"})
-_DEFAULT_ENGINE_ERROR = "Research engine failed to extract usable sources."
+_DEFAULT_ENGINE_ERROR = "Research engine failed to discover usable sources."
 _TAVILY_SECRET_RE = re.compile(r"tvly-[A-Za-z0-9_-]+")
 _BEARER_SECRET_RE = re.compile(r"Bearer\s+[A-Za-z0-9._\-+/=]+", re.IGNORECASE)
 _AUTH_HEADER_RE = re.compile(
@@ -56,38 +67,18 @@ def _sanitize_error_message(message: str) -> str:
     return cleaned.strip()
 
 
-def _extract_engine_error_message(processing_errors: list[ProcessingError]) -> str:
-    """Extract a safe, deduplicated error summary from engine processing_errors."""
-    if not processing_errors:
-        return _DEFAULT_ENGINE_ERROR
-
-    fatal_errors = [
-        err for err in processing_errors if err.stage.strip().lower() in _FATAL_ENGINE_STAGES
-    ]
-    candidates = fatal_errors if fatal_errors else processing_errors
-
-    seen: set[str] = set()
-    messages: list[str] = []
-    for err in candidates:
-        safe_msg = _sanitize_error_message(err.message)
-        if safe_msg and safe_msg not in seen:
-            seen.add(safe_msg)
-            messages.append(safe_msg)
-
-    return "; ".join(messages) if messages else _DEFAULT_ENGINE_ERROR
-
-
 class ResearchCoordinator:
-    """Executes a single JobRecord through Scout Swarm, Synthesis, and Gatekeeper."""
+    """Executes a single HITL JobRecord through Discovery, Browser Review, and Gatekeeper."""
 
     def __init__(
         self,
         *,
         settings: Settings,
         research_engine: ResearchEngineAdapter,
-        synthesis_agent: SynthesisAgent,
         gatekeeper_agent: GatekeeperAgent,
         broadcast: BroadcastFn,
+        synthesis_agent: SynthesisAgent | None = None,
+        session_store: SessionStore | None = None,
         logbook: WorkflowLogbook | None = None,
     ) -> None:
         self.settings = settings
@@ -95,18 +86,32 @@ class ResearchCoordinator:
         self.synthesis_agent = synthesis_agent
         self.gatekeeper_agent = gatekeeper_agent
         self.broadcast = broadcast
+        self.session_store = session_store or SessionStore(settings.dice_sessions_dir)
         self.logbook = logbook
+        self._job_sms: dict[str, JobWorkflowStateMachine] = {}
+
+    def _persist(self, job: JobRecord) -> None:
+        try:
+            self.session_store.save_job(job)
+        except Exception:
+            logger.exception(
+                "Failed to persist session state",
+                extra={"request_id": job.request_id},
+            )
 
     def _transition_job(
         self,
         job: JobRecord,
-        job_sm: JobWorkflowStateMachine,
+        job_sm: JobWorkflowStateMachine | None,
         next_state: ResearchState,
         *,
         reason: str | None = None,
     ) -> None:
         job.state = next_state
-        job_sm.transition(next_state, reason=reason)
+        job.updated_at = utc_now_iso()
+        sm = job_sm or self._job_sms.get(job.request_id)
+        if sm is not None:
+            sm.transition(next_state, reason=reason)
 
     async def _emit_agent(
         self,
@@ -114,274 +119,533 @@ class ResearchCoordinator:
         agent_id: AgentId,
         status: AgentStatus,
         detail: str | None = None,
-        *,
-        agent_sm: AgentStateMachine | None = None,
     ) -> None:
-        if agent_sm is not None:
-            agent_sm.transition(agent_id, status, detail=detail)
         event = make_agent_status(job.request_id, agent_id, status, detail=detail)
         job.agent_statuses[agent_id] = event
         job.updated_at = event["payload"]["timestamp"]
         await self.broadcast(event)
 
+    async def _close_browser(self, job: JobRecord) -> None:
+        session = job.browser_session
+        job.browser_session = None
+        if session is not None:
+            try:
+                await session.close()
+            except Exception:
+                logger.exception(
+                    "Error closing browser session",
+                    extra={"request_id": job.request_id},
+                )
+
+    def _find_source(self, job: JobRecord, source_id: str | None) -> tuple[int, SourceItem] | None:
+        if source_id is None:
+            return None
+        for idx, src in enumerate(job.sources):
+            if src.id == source_id:
+                return idx, src
+        return None
+
+    async def _open_source_at(self, job: JobRecord, index: int) -> None:
+        src = job.sources[index]
+        src.status = "reviewing"
+        src.error = None
+        job.active_source_id = src.id
+        self._transition_job(job, None, "reviewing", reason=f"Reviewing {src.id}")
+        self._persist(job)
+
+        await self.broadcast(
+            make_source_active_changed(
+                job.request_id,
+                source_id=src.id,
+                url=src.url,
+                title=src.title,
+                domain=src.domain,
+                index=index + 1,
+                total=len(job.sources),
+                status="reviewing",
+            )
+        )
+
+        if job.browser_session is None:
+            raise ResearchEngineError("Browser session is not open.")
+
+        try:
+            opened = await job.browser_session.open_source(
+                src.url,
+                cancel_event=job.cancel_event,
+            )
+            if not src.title and opened.title:
+                src.title = opened.title
+            job.updated_at = utc_now_iso()
+            self._persist(job)
+        except EngineCancelledError:
+            raise
+        except SourceOpenError as exc:
+            safe_err = _sanitize_error_message(str(exc)) or "Failed to load source."
+            src.status = "failed"
+            src.error = safe_err
+            job.updated_at = utc_now_iso()
+            self._persist(job)
+            await self.broadcast(make_source_failed(job.request_id, src.id, safe_err))
+            await self.broadcast(
+                make_source_active_changed(
+                    job.request_id,
+                    source_id=src.id,
+                    url=src.url,
+                    title=src.title,
+                    domain=src.domain,
+                    index=index + 1,
+                    total=len(job.sources),
+                    status="failed",
+                    error=safe_err,
+                )
+            )
+        except Exception as exc:
+            safe_err = _sanitize_error_message(str(exc)) or "Failed to load source."
+            src.status = "failed"
+            src.error = safe_err
+            job.updated_at = utc_now_iso()
+            self._persist(job)
+            await self.broadcast(make_source_failed(job.request_id, src.id, safe_err))
+            await self.broadcast(
+                make_source_active_changed(
+                    job.request_id,
+                    source_id=src.id,
+                    url=src.url,
+                    title=src.title,
+                    domain=src.domain,
+                    index=index + 1,
+                    total=len(job.sources),
+                    status="failed",
+                    error=safe_err,
+                )
+            )
+
     async def run(self, job: JobRecord) -> None:
-        """Execute the full pipeline, guaranteeing a terminal state."""
-        active_agent: AgentId = "scout_swarm"
+        """Run discovery, open first source in headed browser, and wait until session finishes."""
         job_sm = JobWorkflowStateMachine(
             request_id=job.request_id,
             initial_state=job.state,
             logbook=self.logbook,
         )
-        agent_sm = AgentStateMachine(
-            request_id=job.request_id,
-            logbook=self.logbook,
-        )
+        self._job_sms[job.request_id] = job_sm
         if self.logbook is not None:
             self.logbook.record(
                 request_id=job.request_id,
                 event="job_started",
                 to_state=job.state,
                 detail=job.query,
-                metadata={"mode": job.mode, "max_sources": self.settings.dice_max_sources},
+                metadata={
+                    "mode": job.mode,
+                    "max_sources": self.settings.dice_max_sources,
+                    "synthesis_enabled": self.settings.dice_synthesis_enabled,
+                },
             )
+
         try:
-            # Stage 1 & 2: Scout Swarm + Sequential Playwright Research Engine
-            self._transition_job(job, job_sm, "research_running", reason="Discovering sources")
-            await self._emit_agent(
-                job, "scout_swarm", "running", "Discovering sources", agent_sm=agent_sm
-            )
+            if job.state != "discovering":
+                self._transition_job(job, job_sm, "discovering", reason="Discovering sources")
+            self._persist(job)
+            await self._emit_agent(job, "scout_swarm", "running", "Discovering sources")
 
-            async def on_engine_progress(progress: ResearchProgressEvent) -> None:
-                ts = progress.timestamp or utc_now_iso()
-                if progress.event_type == "sources_discovered":
-                    capped = progress.sources[: self.settings.dice_max_sources]
-                    job.sources_discovered = capped
-                    self._transition_job(
-                        job, job_sm, "research_running", reason=f"Discovered {len(capped)} sources"
-                    )
-                    job.updated_at = ts
-                    await self.broadcast(
-                        make_source_discovered(job.request_id, capped, timestamp=ts)
-                    )
-                elif progress.event_type == "source_processing":
-                    self._transition_job(
-                        job,
-                        job_sm,
-                        "source_processing",
-                        reason=f"Processing {progress.source_id or 'source'}",
-                    )
-                    ev = make_source_processing(
-                        job.request_id,
-                        source_id=progress.source_id or "",
-                        url=progress.url or "",
-                        title=progress.title or "",
-                        index=progress.index or 1,
-                        total=progress.total or len(job.sources_discovered),
-                        timestamp=ts,
-                    )
-                    job.active_source_event = ev
-                    job.updated_at = ts
-                    await self.broadcast(ev)
-                elif progress.event_type in ("source_completed", "source_failed", "source_skipped"):
-                    status_map = {
-                        "source_completed": "completed",
-                        "source_failed": "failed",
-                        "source_skipped": "skipped",
-                    }
-                    src_id = progress.source_id or ""
-                    ev = make_source_completed(
-                        job.request_id,
-                        source_id=src_id,
-                        status=status_map[progress.event_type],  # type: ignore[arg-type]
-                        snippet=progress.snippet,
-                        timestamp=ts,
-                    )
-                    job.sources_completed[src_id] = ev
-                    job.active_source_event = None
-                    job.updated_at = ts
-                    if self.logbook is not None:
-                        self.logbook.record(
-                            request_id=job.request_id,
-                            event=progress.event_type,
-                            agent_id="scout_swarm",
-                            detail=progress.error or src_id,
-                        )
-                    await self.broadcast(ev)
-
-            engine_result = await self.research_engine.run(
+            discovered = await self.research_engine.discover_sources(
                 job.query,
-                request_id=job.request_id,
                 max_sources=self.settings.dice_max_sources,
-                progress_callback=on_engine_progress,
                 cancel_event=job.cancel_event,
             )
 
-            if job.cancel_event.is_set() or engine_result.completion_status == "cancelled":
-                await self._handle_cancelled(job, active_agent, job_sm=job_sm, agent_sm=agent_sm)
+            if job.cancel_event.is_set():
+                await self._handle_cancelled(job, job_sm=job_sm, reason="Stopped by user")
                 return
 
-            if engine_result.completion_status == "failed":
-                error_msg = _extract_engine_error_message(engine_result.processing_errors)
-                await self._emit_agent(
-                    job, "scout_swarm", "error", error_msg, agent_sm=agent_sm
-                )
-                await self._handle_failure(job, error_msg, job_sm=job_sm)
+            if not discovered:
+                msg = _DEFAULT_ENGINE_ERROR
+                await self._emit_agent(job, "scout_swarm", "error", msg)
+                await self._handle_failure(job, msg, job_sm=job_sm)
                 return
+
+            capped = discovered[: self.settings.dice_max_sources]
+            job.sources = [
+                SourceItem(
+                    id=src.id,
+                    url=src.url,
+                    title=src.title,
+                    domain=src.domain,
+                    order=idx,
+                    status="queued",
+                )
+                for idx, src in enumerate(capped, start=1)
+            ]
+
+            self._transition_job(
+                job,
+                job_sm,
+                "awaiting_review",
+                reason=f"Discovered {len(job.sources)} sources",
+            )
+            self._persist(job)
 
             await self._emit_agent(
                 job,
                 "scout_swarm",
                 "completed",
-                f"Processed {len(engine_result.sources_processed)} sources",
-                agent_sm=agent_sm,
+                f"Discovered {len(job.sources)} candidate sources",
             )
-
-            # Stage 3: Synthesis Agent (Ollama)
-            active_agent = "synthesis"
-            self._transition_job(job, job_sm, "synthesis_running", reason="Synthesizing findings")
-            await self._emit_agent(
-                job, "synthesis", "running", "Synthesizing findings", agent_sm=agent_sm
-            )
-
-            async def on_synthesis_progress(
-                pct: int,
-                step: str,
-                findings: list[FindingItem] | None,
-            ) -> None:
-                job.synthesis_progress = pct
-                job.synthesis_step = step
-                ev = make_synthesis_progress(job.request_id, pct, step, findings=findings)
-                job.updated_at = ev["payload"]["timestamp"]
-                await self.broadcast(ev)
-
-            synthesis_result = await self.synthesis_agent.synthesize(
-                query=job.query,
-                engine_result=engine_result,
-                cancel_event=job.cancel_event,
-                on_progress=on_synthesis_progress,
-            )
+            await self.broadcast(make_sources_discovered(job.request_id, job.sources))
+            await self.broadcast(make_source_queue_ready(job.request_id, job.sources))
 
             if job.cancel_event.is_set():
-                await self._handle_cancelled(job, active_agent, job_sm=job_sm, agent_sm=agent_sm)
+                await self._handle_cancelled(job, job_sm=job_sm, reason="Stopped by user")
                 return
 
-            await self._emit_agent(
-                job, "synthesis", "completed", "Synthesis complete", agent_sm=agent_sm
-            )
-
-            # Stage 4: Gatekeeper Agent (Deterministic + Ollama)
-            active_agent = "gatekeeper"
-            self._transition_job(
-                job, job_sm, "validation_running", reason="Validating citations and evidence"
-            )
-            await self._emit_agent(
-                job,
-                "gatekeeper",
-                "running",
-                "Validating citations and evidence",
-                agent_sm=agent_sm,
-            )
-            job.validation_status = "running"
-            await self.broadcast(
-                make_gatekeeper_validation(
-                    job.request_id,
-                    "running",
-                    notes="Verifying source attribution and evidence support",
-                )
-            )
-
-            gatekeeper_result = await self.gatekeeper_agent.validate(
-                query=job.query,
-                engine_result=engine_result,
-                synthesis=synthesis_result,
-                cancel_event=job.cancel_event,
-            )
+            job.browser_session = await self.research_engine.open_browser_session()
 
             if job.cancel_event.is_set():
-                await self._handle_cancelled(job, active_agent, job_sm=job_sm, agent_sm=agent_sm)
+                await self._handle_cancelled(job, job_sm=job_sm, reason="Stopped by user")
                 return
 
-            job.validation_status = gatekeeper_result.status
-            job.validation_notes = gatekeeper_result.notes
-            await self.broadcast(
-                make_gatekeeper_validation(
-                    job.request_id,
-                    gatekeeper_result.status,
-                    notes=gatekeeper_result.notes,
-                )
-            )
+            async with job.command_lock:
+                if job.cancel_event.is_set():
+                    await self._handle_cancelled(job, job_sm=job_sm, reason="Stopped by user")
+                    return
+                await self._open_source_at(job, 0)
 
-            if gatekeeper_result.status == "failed":
-                await self._emit_agent(
-                    job, "gatekeeper", "error", gatekeeper_result.notes, agent_sm=agent_sm
-                )
-                await self._handle_failure(job, gatekeeper_result.notes, job_sm=job_sm)
-                return
+            # Park until interactive commands complete or cancel the session
+            await job.done_event.wait()
 
-            await self._emit_agent(
-                job,
-                "gatekeeper",
-                "completed",
-                gatekeeper_result.notes,
-                agent_sm=agent_sm,
-            )
-
-            # Stage 5: Final Completion (passed or flagged)
-            self._transition_job(job, job_sm, "completed", reason=gatekeeper_result.status)
-            completed_ev = make_research_completed(
-                job.request_id,
-                final_answer=synthesis_result.final_answer,
-                findings=synthesis_result.findings,
-                citations=synthesis_result.citations,
-            )
-            job.final_event = completed_ev
-            job.updated_at = completed_ev["payload"]["timestamp"]
-            await self.broadcast(completed_ev)
-
+        except EngineCancelledError:
+            await self._handle_cancelled(job, job_sm=job_sm, reason="Stopped by user")
         except asyncio.CancelledError:
-            await self._handle_cancelled(job, active_agent, job_sm=job_sm, agent_sm=agent_sm)
+            await self._handle_cancelled(job, job_sm=job_sm, reason="Stopped by user")
         except Exception as exc:
-            logger.exception(
-                "Research job failed",
-                extra={"request_id": job.request_id, "stage": active_agent},
-            )
-            safe_error = _sanitize_error_message(str(exc)) or "Unexpected research pipeline error."
-            await self._emit_agent(job, active_agent, "error", safe_error, agent_sm=agent_sm)
+            logger.exception("Research session failed", extra={"request_id": job.request_id})
+            safe_error = _sanitize_error_message(str(exc)) or _DEFAULT_ENGINE_ERROR
+            await self._emit_agent(job, "scout_swarm", "error", safe_error)
             await self._handle_failure(job, safe_error, job_sm=job_sm)
         finally:
+            await self._close_browser(job)
+            job.done_event.set()
+            self._job_sms.pop(job.request_id, None)
             if self.logbook is not None:
                 summary = job_sm.summary()
-                summary["agent_anomalies"] = agent_sm.anomaly_count
                 self.logbook.record(
                     request_id=job.request_id,
                     event="job_summary",
                     to_state=job.state,
                     duration_ms=summary["total_duration_ms"],
-                    valid=(job_sm.anomaly_count == 0 and agent_sm.anomaly_count == 0),
+                    valid=(job_sm.anomaly_count == 0),
                     detail=job.error,
                     metadata=summary,
                 )
 
+    async def handle_save_highlight(
+        self,
+        job: JobRecord,
+        *,
+        source_id: str | None = None,
+    ) -> dict[str, Any] | None:
+        """Capture the active browser selection verbatim as a HighlightItem."""
+        async with job.command_lock:
+            if job.state != "reviewing" or job.active_source_id is None:
+                return make_error(
+                    code="INVALID_STATE",
+                    message="Cannot save highlight when no source is actively under review.",
+                    request_id=job.request_id,
+                    command="save_highlight",
+                )
+
+            found = self._find_source(job, job.active_source_id)
+            if found is None:
+                return make_error(
+                    code="INVALID_SOURCE",
+                    message="Active source not found in session.",
+                    request_id=job.request_id,
+                    command="save_highlight",
+                )
+            _, active_src = found
+
+            if source_id is not None and source_id != active_src.id:
+                return make_error(
+                    code="SOURCE_MISMATCH",
+                    message=f"sourceId '{source_id}' does not match active source '{active_src.id}'.",
+                    request_id=job.request_id,
+                    command="save_highlight",
+                )
+
+            if active_src.status == "failed":
+                return make_error(
+                    code="SOURCE_FAILED",
+                    message="Cannot capture highlight from a failed source.",
+                    request_id=job.request_id,
+                    command="save_highlight",
+                )
+
+            if job.browser_session is None:
+                return make_error(
+                    code="BROWSER_UNAVAILABLE",
+                    message="Browser session is not active.",
+                    request_id=job.request_id,
+                    command="save_highlight",
+                )
+
+            try:
+                captured = await job.browser_session.capture_selection()
+            except EmptySelectionError as exc:
+                return make_error(
+                    code="EMPTY_SELECTION",
+                    message=str(exc),
+                    request_id=job.request_id,
+                    command="save_highlight",
+                )
+            except ResearchEngineError as exc:
+                return make_error(
+                    code="CAPTURE_FAILED",
+                    message=_sanitize_error_message(str(exc)) or "Failed to capture selection.",
+                    request_id=job.request_id,
+                    command="save_highlight",
+                )
+
+            now = utc_now_iso()
+            hl = HighlightItem(
+                id=f"hl-{len(job.highlights) + 1}",
+                requestId=job.request_id,
+                sourceId=active_src.id,
+                sourceTitle=active_src.title,
+                sourceUrl=active_src.url,
+                passage=captured.passage,
+                capturedAt=now,
+                start_offset=captured.start_offset,
+                end_offset=captured.end_offset,
+                heading_path=captured.heading_path,
+            )
+            job.highlights.append(hl)
+
+            citation = CitationItem(
+                id=f"cit-{len(job.citations) + 1}",
+                sourceId=active_src.id,
+                title=active_src.title,
+                url=active_src.url,
+                domain=active_src.domain,
+                quote=captured.passage,
+            )
+            job.citations.append(citation)
+            job.updated_at = now
+            self._persist(job)
+
+            await self.broadcast(make_highlight_saved(job.request_id, hl, timestamp=now))
+            return None
+
+    async def handle_add_note(
+        self,
+        job: JobRecord,
+        *,
+        source_id: str,
+        text: str,
+        highlight_id: str | None = None,
+    ) -> dict[str, Any] | None:
+        """Attach a personal user note to a source (and optionally a highlight)."""
+        async with job.command_lock:
+            if job.state not in ("awaiting_review", "reviewing"):
+                return make_error(
+                    code="INVALID_STATE",
+                    message="Cannot add note outside an active review session.",
+                    request_id=job.request_id,
+                    command="add_note",
+                )
+
+            cleaned_text = text.strip()
+            if not cleaned_text:
+                return make_error(
+                    code="EMPTY_NOTE",
+                    message="Note text must not be empty.",
+                    request_id=job.request_id,
+                    command="add_note",
+                )
+
+            if self._find_source(job, source_id) is None:
+                return make_error(
+                    code="INVALID_SOURCE",
+                    message=f"Source '{source_id}' not found in session.",
+                    request_id=job.request_id,
+                    command="add_note",
+                )
+
+            if highlight_id is not None:
+                linked = next((h for h in job.highlights if h.id == highlight_id), None)
+                if linked is None:
+                    return make_error(
+                        code="INVALID_HIGHLIGHT",
+                        message=f"Highlight '{highlight_id}' not found in session.",
+                        request_id=job.request_id,
+                        command="add_note",
+                    )
+                if linked.sourceId != source_id:
+                    return make_error(
+                        code="HIGHLIGHT_SOURCE_MISMATCH",
+                        message=f"Highlight '{highlight_id}' belongs to source '{linked.sourceId}', not '{source_id}'.",
+                        request_id=job.request_id,
+                        command="add_note",
+                    )
+
+            now = utc_now_iso()
+            note = NoteItem(
+                id=f"note-{len(job.notes) + 1}",
+                requestId=job.request_id,
+                sourceId=source_id,
+                highlightId=highlight_id,
+                text=cleaned_text,
+                createdAt=now,
+            )
+            job.notes.append(note)
+            job.updated_at = now
+            self._persist(job)
+
+            await self.broadcast(make_note_saved(job.request_id, note, timestamp=now))
+            return None
+
+    async def handle_next_source(self, job: JobRecord) -> dict[str, Any] | None:
+        """Mark active source reviewed (unless failed/skipped) and advance or complete."""
+        async with job.command_lock:
+            if job.state not in ("awaiting_review", "reviewing"):
+                return make_error(
+                    code="INVALID_STATE",
+                    message="Cannot advance source outside an active review session.",
+                    request_id=job.request_id,
+                    command="next_source",
+                )
+
+            found = self._find_source(job, job.active_source_id)
+            if found is not None:
+                _, active_src = found
+                if active_src.status == "reviewing":
+                    active_src.status = "reviewed"
+                    job.updated_at = utc_now_iso()
+                    self._persist(job)
+                    await self.broadcast(make_source_reviewed(job.request_id, active_src.id))
+
+            await self._advance_or_complete(job)
+            return None
+
+    async def handle_skip_source(self, job: JobRecord) -> dict[str, Any] | None:
+        """Mark active source skipped and advance or complete."""
+        async with job.command_lock:
+            if job.state not in ("awaiting_review", "reviewing"):
+                return make_error(
+                    code="INVALID_STATE",
+                    message="Cannot skip source outside an active review session.",
+                    request_id=job.request_id,
+                    command="skip_source",
+                )
+
+            found = self._find_source(job, job.active_source_id)
+            if found is not None:
+                _, active_src = found
+                active_src.status = "skipped"
+                job.updated_at = utc_now_iso()
+                self._persist(job)
+                await self.broadcast(make_source_skipped(job.request_id, active_src.id))
+
+            await self._advance_or_complete(job)
+            return None
+
+    async def _advance_or_complete(self, job: JobRecord) -> None:
+        next_idx = next(
+            (i for i, s in enumerate(job.sources) if s.status == "queued"),
+            None,
+        )
+        if next_idx is not None:
+            try:
+                await self._open_source_at(job, next_idx)
+            except EngineCancelledError:
+                await self._handle_cancelled(job, reason="Stopped by user")
+            return
+
+        # All sources reviewed/skipped/failed -> close browser, run deterministic Gatekeeper
+        job.active_source_id = None
+        await self._close_browser(job)
+
+        await self._emit_agent(
+            job, "gatekeeper", "running", "Validating structural evidence integrity"
+        )
+        validation = self.gatekeeper_agent.validate_session(
+            request_id=job.request_id,
+            query=job.query,
+            sources=job.sources,
+            highlights=job.highlights,
+            notes=job.notes,
+            citations=job.citations,
+        )
+        job.validation_status = validation.validation_status
+        job.validation_notes = validation.validation_notes
+        job.validation_passed = validation.passed
+        job.validation_issues = list(validation.issues)
+
+        await self.broadcast(
+            make_gatekeeper_validation(
+                job.request_id,
+                status=validation.validation_status,
+                passed=validation.passed,
+                notes=validation.validation_notes,
+                issues=validation.issues or None,
+            )
+        )
+        await self._emit_agent(
+            job,
+            "gatekeeper",
+            "completed" if validation.passed else "error",
+            validation.validation_notes,
+        )
+
+        self._transition_job(job, None, "completed", reason=validation.validation_status)
+        self._persist(job)
+
+        completed_ev = make_research_completed(
+            job.request_id,
+            query=job.query,
+            sources=job.sources,
+            highlights=job.highlights,
+            notes=job.notes,
+            citations=job.citations,
+            validation_status=validation.validation_status,
+            validation_notes=validation.validation_notes,
+            passed=validation.passed,
+        )
+        job.final_event = completed_ev
+        job.updated_at = completed_ev["payload"]["timestamp"]
+        await self.broadcast(completed_ev)
+        job.done_event.set()
+
+    async def handle_stop_research(self, job: JobRecord) -> None:
+        """Cooperatively cancel an active HITL session."""
+        job.cancel_event.set()
+        if job.state in ("awaiting_review", "reviewing") and not job.command_lock.locked():
+            async with job.command_lock:
+                if not job.done_event.is_set() and job.state not in (
+                    "completed",
+                    "failed",
+                    "cancelled",
+                ):
+                    await self._handle_cancelled(job, reason="Stopped by user")
+
     async def _handle_cancelled(
         self,
         job: JobRecord,
-        active_agent: AgentId,
         *,
         job_sm: JobWorkflowStateMachine | None = None,
-        agent_sm: AgentStateMachine | None = None,
+        reason: str = "Stopped by user",
     ) -> None:
-        if job_sm is not None:
-            self._transition_job(job, job_sm, "interrupted", reason="Stopped by user")
-        else:
-            job.state = "interrupted"
-        job.active_source_event = None
-        await self._emit_agent(
-            job, active_agent, "stopped", "Stopped by user", agent_sm=agent_sm
-        )
-        stopped_ev = make_research_stopped(job.request_id, reason="Stopped by user")
-        job.final_event = stopped_ev
-        job.updated_at = stopped_ev["payload"]["timestamp"]
-        await self.broadcast(stopped_ev)
+        if job.state in ("completed", "failed", "cancelled"):
+            job.done_event.set()
+            return
+        self._transition_job(job, job_sm, "cancelled", reason=reason)
+        job.active_source_id = None
+        await self._close_browser(job)
+        self._persist(job)
+        cancelled_ev = make_research_cancelled(job.request_id, reason=reason)
+        job.final_event = cancelled_ev
+        job.updated_at = cancelled_ev["payload"]["timestamp"]
+        await self.broadcast(cancelled_ev)
+        job.done_event.set()
 
     async def _handle_failure(
         self,
@@ -390,13 +654,16 @@ class ResearchCoordinator:
         *,
         job_sm: JobWorkflowStateMachine | None = None,
     ) -> None:
-        if job_sm is not None:
-            self._transition_job(job, job_sm, "failed", reason=error_message)
-        else:
-            job.state = "failed"
-        job.active_source_event = None
+        if job.state in ("completed", "failed", "cancelled"):
+            job.done_event.set()
+            return
+        self._transition_job(job, job_sm, "failed", reason=error_message)
+        job.active_source_id = None
         job.error = error_message
+        await self._close_browser(job)
+        self._persist(job)
         failed_ev = make_research_failed(job.request_id, error=error_message)
         job.final_event = failed_ev
         job.updated_at = failed_ev["payload"]["timestamp"]
         await self.broadcast(failed_ev)
+        job.done_event.set()
