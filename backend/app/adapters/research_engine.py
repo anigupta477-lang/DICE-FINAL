@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import asyncio
 from dataclasses import dataclass
-from typing import Any, Protocol
+from typing import Any, Awaitable, Callable, Literal, Protocol
 
 from app.config import Settings
 from app.models.research import DiscoveredSource
@@ -150,7 +150,16 @@ class _RealBrowserSessionWrapper:
 
 
 class RealResearchEngineAdapter:
-    """Adapter invoking backend/research discovery + headed Playwright browser session."""
+    """Adapter invoking backend/research discovery + headed Playwright or remote browser session."""
+
+    def __init__(
+        self,
+        *,
+        browser_mode: Literal["local", "remote"] = "local",
+        remote_session_factory: Callable[[], Awaitable[InteractiveBrowserSession]] | None = None,
+    ) -> None:
+        self._browser_mode = browser_mode
+        self._remote_session_factory = remote_session_factory
 
     async def discover_sources(
         self,
@@ -181,7 +190,19 @@ class RealResearchEngineAdapter:
                 raise EngineCancelledError("Discovery cancelled.") from exc
             raise ResearchEngineError(str(exc)) from exc
 
-    async def open_browser_session(self) -> InteractiveBrowserSession:
+    async def open_browser_session(
+        self,
+        *,
+        session_factory: Callable[[], Awaitable[InteractiveBrowserSession]] | None = None,
+    ) -> InteractiveBrowserSession:
+        if self._browser_mode == "remote":
+            factory = session_factory or self._remote_session_factory
+            if factory is None:
+                raise ResearchEngineUnavailableError(
+                    "Remote browser session factory is not configured."
+                )
+            return await factory()
+
         try:
             from research.browser import ResearchBrowserSession
             from research.config import ResearchConfig
@@ -277,4 +298,4 @@ def build_research_engine_adapter(settings: Settings) -> ResearchEngineAdapter:
     """Instantiate either the real research engine adapter or the mock stub."""
     if settings.dice_research_engine_mode == "mock":
         return MockResearchEngineAdapter()
-    return RealResearchEngineAdapter()
+    return RealResearchEngineAdapter(browser_mode=settings.dice_browser_mode)

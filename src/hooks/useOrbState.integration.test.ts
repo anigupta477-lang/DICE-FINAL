@@ -380,6 +380,7 @@ describe('useOrbState Orb + Sidebar integration', () => {
     expect(sockets[0].sent).toHaveLength(1);
     expect(JSON.parse(sockets[0].sent[0])).toEqual({
       type: 'submit_research',
+      commandId: expect.any(String),
       payload: {
         requestId,
         query: 'How does DICE coordinate windows?',
@@ -511,22 +512,27 @@ describe('useOrbState Orb + Sidebar integration', () => {
     expect(sentCommands).toEqual([
       {
         type: 'submit_research',
+        commandId: expect.any(String),
         payload: { requestId, query: 'Review commands test', mode: 'text' },
       },
       {
         type: 'save_highlight',
+        commandId: expect.any(String),
         payload: { requestId, sourceId: 's1' },
       },
       {
         type: 'add_note',
+        commandId: expect.any(String),
         payload: { requestId, sourceId: 's1', text: 'Important detail', highlightId: 'h1' },
       },
       {
         type: 'next_source',
+        commandId: expect.any(String),
         payload: { requestId },
       },
       {
         type: 'skip_source',
+        commandId: expect.any(String),
         payload: { requestId },
       },
       {
@@ -552,6 +558,7 @@ describe('useOrbState Orb + Sidebar integration', () => {
     expect(sockets[0].sent).toHaveLength(2);
     expect(JSON.parse(sockets[0].sent[1])).toEqual({
       type: 'stop_research',
+      commandId: expect.any(String),
       payload: { requestId },
     });
 
@@ -671,6 +678,7 @@ describe('useOrbState Orb + Sidebar integration', () => {
     expect(sockets[0].sent).toHaveLength(1);
     expect(JSON.parse(sockets[0].sent[0])).toEqual({
       type: 'submit_research',
+      commandId: expect.any(String),
       payload: {
         requestId: orb.result.state.research.requestId,
         query: 'Voice query test',

@@ -1,6 +1,7 @@
 import type { BackendEvent, ClientCommand, ConnectionStatus } from '../types/dice';
+import { DEFAULT_BACKEND_WS_URL, resolveBackendWsUrl } from './authClient';
 
-export const DEFAULT_RESEARCH_WS_URL = 'ws://127.0.0.1:8000/ws/research';
+export const DEFAULT_RESEARCH_WS_URL = DEFAULT_BACKEND_WS_URL;
 
 export interface WebSocketLike {
   readonly readyState: number;
@@ -18,6 +19,8 @@ export interface ResearchClientOptions {
   maxReconnectDelayMs?: number;
   maxReconnectAttempts?: number;
   createWebSocket?: (url: string) => WebSocketLike;
+  getAccessToken?: () => Promise<string | null> | string | null;
+  random?: () => number;
 }
 
 const VALID_BACKEND_EVENT_TYPES = new Set<BackendEvent['type']>([
@@ -36,9 +39,52 @@ const VALID_BACKEND_EVENT_TYPES = new Set<BackendEvent['type']>([
   'research.cancelled',
   'research.state',
   'agent.status',
+  'browser.open_source',
+  'browser.capture_selection',
+  'browser.close',
+  'command.ack',
   'pong',
   'error',
 ]);
+
+const MUTATING_COMMAND_TYPES = new Set<ClientCommand['type']>([
+  'submit_research',
+  'save_highlight',
+  'add_note',
+  'next_source',
+  'skip_source',
+  'stop_research',
+]);
+
+const TERMINAL_EVENT_TYPES = new Set<BackendEvent['type']>([
+  'research.completed',
+  'research.failed',
+  'research.cancelled',
+]);
+
+let commandCounter = 0;
+
+function generateCommandId(): string {
+  if (typeof crypto !== 'undefined' && typeof crypto.randomUUID === 'function') {
+    return crypto.randomUUID();
+  }
+  commandCounter += 1;
+  return `cmd-${Date.now()}-${commandCounter}`;
+}
+
+function appendTokenToWsUrl(baseUrl: string, token: string | null): string {
+  if (!token) {
+    return baseUrl;
+  }
+  try {
+    const parsed = new URL(baseUrl);
+    parsed.searchParams.set('token', token);
+    return parsed.toString();
+  } catch {
+    const sep = baseUrl.includes('?') ? '&' : '?';
+    return `${baseUrl}${sep}token=${encodeURIComponent(token)}`;
+  }
+}
 
 export function parseBackendEvent(raw: string): BackendEvent | null {
   try {
@@ -52,16 +98,24 @@ export function parseBackendEvent(raw: string): BackendEvent | null {
       return null;
     }
 
-    const candidate = parsed as { type: unknown; payload: unknown };
-    if (typeof candidate.type !== 'string' || typeof candidate.payload !== 'object' || candidate.payload === null) {
+    const candidate = parsed as { type: unknown; payload: unknown; seq?: unknown };
+    if (
+      typeof candidate.type !== 'string' ||
+      typeof candidate.payload !== 'object' ||
+      candidate.payload === null
+    ) {
       return null;
     }
 
     if (candidate.type === 'research.stopped') {
-      return {
+      const mapped: BackendEvent = {
         type: 'research.cancelled',
-        payload: candidate.payload,
-      } as BackendEvent;
+        payload: candidate.payload as Extract<BackendEvent, { type: 'research.cancelled' }>['payload'],
+      };
+      if (typeof candidate.seq === 'number') {
+        mapped.seq = candidate.seq;
+      }
+      return mapped;
     }
 
     if (!VALID_BACKEND_EVENT_TYPES.has(candidate.type as BackendEvent['type'])) {
@@ -82,27 +136,44 @@ export class ResearchClient {
   private readonly maxReconnectDelayMs: number;
   private readonly maxReconnectAttempts: number;
   private readonly createWebSocket: (url: string) => WebSocketLike;
+  private readonly getAccessToken?: () => Promise<string | null> | string | null;
+  private readonly random: () => number;
 
   private ws: WebSocketLike | null = null;
   private status: ConnectionStatus = 'disconnected';
   private reconnectAttempts = 0;
   private reconnectTimer: ReturnType<typeof setTimeout> | null = null;
   private manualDisconnect = false;
+  private hasConnectedOnce = false;
+  private connectEpoch = 0;
+
+  private activeRequestId: string | null = null;
+  private lastSeqByRequest = new Map<string, number>();
 
   private statusListeners = new Set<(status: ConnectionStatus, error: string | null) => void>();
   private eventListeners = new Set<(event: BackendEvent) => void>();
 
   constructor(options: ResearchClientOptions = {}) {
-    this.url = options.url ?? DEFAULT_RESEARCH_WS_URL;
+    this.url = options.url ?? resolveBackendWsUrl();
     this.baseReconnectDelayMs = options.baseReconnectDelayMs ?? 2000;
     this.maxReconnectDelayMs = options.maxReconnectDelayMs ?? 30000;
     this.maxReconnectAttempts = options.maxReconnectAttempts ?? 5;
     this.createWebSocket =
       options.createWebSocket ?? ((url: string) => new WebSocket(url) as unknown as WebSocketLike);
+    this.getAccessToken = options.getAccessToken;
+    this.random = options.random ?? Math.random;
   }
 
   getStatus(): ConnectionStatus {
     return this.status;
+  }
+
+  getActiveRequestId(): string | null {
+    return this.activeRequestId;
+  }
+
+  getLastSeq(requestId: string): number | undefined {
+    return this.lastSeqByRequest.get(requestId);
   }
 
   onStatusChange(
@@ -134,15 +205,51 @@ export class ResearchClient {
 
     this.manualDisconnect = false;
     this.clearReconnectTimer();
+    const epoch = ++this.connectEpoch;
     this.setStatus(this.reconnectAttempts > 0 ? 'reconnecting' : 'connecting', null);
 
+    if (!this.getAccessToken) {
+      this.openSocket(this.url);
+      return;
+    }
+
     try {
-      const ws = this.createWebSocket(this.url);
+      const tokenResult = this.getAccessToken();
+      if (tokenResult && typeof (tokenResult as PromiseLike<string | null>).then === 'function') {
+        void (tokenResult as Promise<string | null>)
+          .then((token) => {
+            if (this.manualDisconnect || this.connectEpoch !== epoch) {
+              return;
+            }
+            this.openSocket(appendTokenToWsUrl(this.url, token));
+          })
+          .catch(() => {
+            if (this.manualDisconnect || this.connectEpoch !== epoch) {
+              return;
+            }
+            this.openSocket(this.url);
+          });
+      } else {
+        this.openSocket(appendTokenToWsUrl(this.url, tokenResult as string | null));
+      }
+    } catch {
+      this.openSocket(this.url);
+    }
+  }
+
+  private openSocket(targetUrl: string): void {
+    try {
+      const ws = this.createWebSocket(targetUrl);
       this.ws = ws;
 
       ws.onopen = () => {
+        const isReconnect = this.hasConnectedOnce || this.reconnectAttempts > 0;
+        this.hasConnectedOnce = true;
         this.reconnectAttempts = 0;
         this.setStatus('connected', null);
+        if (isReconnect && this.activeRequestId) {
+          this.requestState(this.activeRequestId, this.lastSeqByRequest.get(this.activeRequestId));
+        }
       };
 
       ws.onmessage = (msg) => {
@@ -150,9 +257,32 @@ export class ResearchClient {
           return;
         }
         const event = parseBackendEvent(msg.data);
-        if (event) {
-          this.eventListeners.forEach((listener) => listener(event));
+        if (!event) {
+          return;
         }
+
+        const payload = event.payload as { requestId?: unknown };
+        const requestId = typeof payload.requestId === 'string' ? payload.requestId : null;
+
+        if (requestId && typeof event.seq === 'number') {
+          const prevSeq = this.lastSeqByRequest.get(requestId);
+          if (prevSeq !== undefined && event.seq <= prevSeq) {
+            return;
+          }
+          this.lastSeqByRequest.set(requestId, event.seq);
+        }
+
+        if (requestId) {
+          if (TERMINAL_EVENT_TYPES.has(event.type)) {
+            if (this.activeRequestId === requestId) {
+              this.activeRequestId = null;
+            }
+          } else if (event.type !== 'error' && event.type !== 'command.ack') {
+            this.activeRequestId = requestId;
+          }
+        }
+
+        this.eventListeners.forEach((listener) => listener(event));
       };
 
       ws.onerror = () => {
@@ -175,8 +305,10 @@ export class ResearchClient {
 
   disconnect(): void {
     this.manualDisconnect = true;
+    this.connectEpoch += 1;
     this.clearReconnectTimer();
     this.reconnectAttempts = 0;
+    this.hasConnectedOnce = false;
     if (this.ws) {
       this.ws.onopen = null;
       this.ws.onmessage = null;
@@ -196,11 +328,22 @@ export class ResearchClient {
     if (!this.ws || this.ws.readyState !== WS_OPEN) {
       return false;
     }
-    this.ws.send(JSON.stringify(command));
+    let outbound = command;
+    if (MUTATING_COMMAND_TYPES.has(command.type)) {
+      const mutating = command as Extract<
+        ClientCommand,
+        { type: 'submit_research' | 'save_highlight' | 'add_note' | 'next_source' | 'skip_source' | 'stop_research' }
+      >;
+      if (!mutating.commandId) {
+        outbound = { ...mutating, commandId: generateCommandId() };
+      }
+    }
+    this.ws.send(JSON.stringify(outbound));
     return true;
   }
 
   submitResearch(requestId: string, query: string, mode: 'voice' | 'text' = 'text'): boolean {
+    this.activeRequestId = requestId;
     return this.sendCommand({
       type: 'submit_research',
       payload: { requestId, query, mode },
@@ -244,10 +387,33 @@ export class ResearchClient {
     });
   }
 
-  requestState(requestId?: string): boolean {
+  requestState(requestId?: string, lastSeq?: number): boolean {
+    const payload: { requestId?: string; lastSeq?: number } = {};
+    if (requestId) {
+      payload.requestId = requestId;
+    }
+    if (typeof lastSeq === 'number') {
+      payload.lastSeq = lastSeq;
+    }
     return this.sendCommand({
       type: 'request_state',
-      payload: requestId ? { requestId } : {},
+      payload,
+    });
+  }
+
+  sendBrowserResult(payload: {
+    requestId: string;
+    commandId: string;
+    action: 'open_source' | 'capture_selection' | 'close';
+    ok: boolean;
+    data?: Record<string, unknown> | null;
+    errorCode?: string | null;
+    errorMessage?: string | null;
+  }): boolean {
+    return this.sendCommand({
+      type: 'browser_result',
+      commandId: payload.commandId,
+      payload,
     });
   }
 
@@ -261,10 +427,11 @@ export class ResearchClient {
       return;
     }
 
-    const delay = Math.min(
+    const baseDelay = Math.min(
       this.baseReconnectDelayMs * Math.pow(2, this.reconnectAttempts),
       this.maxReconnectDelayMs,
     );
+    const delay = Math.max(0, Math.round(baseDelay * (0.75 + 0.25 * this.random())));
     this.reconnectAttempts += 1;
     this.setStatus('reconnecting', null);
 

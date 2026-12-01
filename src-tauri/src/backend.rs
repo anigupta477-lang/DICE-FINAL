@@ -113,8 +113,60 @@ fn update_and_emit_status(app: &AppHandle, status: BackendStatusPayload) {
     let _ = app.emit(EVENT_BACKEND_STATUS, status);
 }
 
+pub(crate) fn is_remote_backend_url(url: &str) -> bool {
+    let trimmed = url.trim();
+    if trimmed.is_empty() {
+        return false;
+    }
+
+    let without_scheme = trimmed
+        .strip_prefix("https://")
+        .or_else(|| trimmed.strip_prefix("http://"))
+        .or_else(|| trimmed.strip_prefix("wss://"))
+        .or_else(|| trimmed.strip_prefix("ws://"))
+        .unwrap_or(trimmed);
+
+    let authority = without_scheme
+        .split(['/', '?', '#'])
+        .next()
+        .unwrap_or("")
+        .trim();
+
+    if authority.is_empty() {
+        return false;
+    }
+
+    let host = if authority.starts_with('[') {
+        authority
+            .split(']')
+            .next()
+            .map(|h| h.trim_start_matches('['))
+            .unwrap_or("")
+    } else {
+        authority.split(':').next().unwrap_or("")
+    };
+
+    let host_lower = host.to_ascii_lowercase();
+    !host_lower.is_empty()
+        && !matches!(host_lower.as_str(), "localhost" | "127.0.0.1" | "::1" | "0.0.0.0")
+}
+
 pub fn start_backend_if_needed(app: AppHandle) {
     std::thread::spawn(move || {
+        if let Ok(remote_url) = std::env::var("DICE_BACKEND_URL") {
+            if is_remote_backend_url(&remote_url) {
+                update_and_emit_status(
+                    &app,
+                    BackendStatusPayload {
+                        ready: true,
+                        managed: false,
+                        error: None,
+                    },
+                );
+                return;
+            }
+        }
+
         if is_backend_reachable() {
             update_and_emit_status(
                 &app,
@@ -359,5 +411,15 @@ mod tests {
         assert_eq!(resolve_backend_paths_from(&[root.clone()]), None);
 
         let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn is_remote_backend_url_identifies_cloud_vs_local_urls() {
+        assert!(is_remote_backend_url("https://dice-backend.onrender.com"));
+        assert!(is_remote_backend_url("https://api.example.com:8443/v1"));
+        assert!(!is_remote_backend_url("http://localhost:8000"));
+        assert!(!is_remote_backend_url("http://127.0.0.1:8000"));
+        assert!(!is_remote_backend_url("http://[::1]:8000"));
+        assert!(!is_remote_backend_url(""));
     }
 }

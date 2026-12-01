@@ -2,11 +2,13 @@
 
 from __future__ import annotations
 
-from fastapi import APIRouter, Request
+from fastapi import APIRouter, Depends, Request
 from fastapi.responses import JSONResponse, StreamingResponse
 from pydantic import BaseModel
 
+from app.auth.jwt import AuthenticatedUser, get_current_user
 from app.providers.elevenlabs import ElevenLabsError, truncate_for_speech
+from app.providers.gemini import GeminiClient
 from app.providers.ollama import OllamaError
 
 router = APIRouter(prefix="/api/voice", tags=["voice"])
@@ -43,7 +45,10 @@ def _voice_error_response(exc: ElevenLabsError) -> JSONResponse:
 
 
 @router.get("/status")
-async def voice_status(request: Request) -> JSONResponse:
+async def voice_status(
+    request: Request,
+    _user: AuthenticatedUser = Depends(get_current_user),
+) -> JSONResponse:
     settings = request.app.state.settings
     elevenlabs = request.app.state.elevenlabs_client
     stt_configured = elevenlabs.is_stt_configured()
@@ -61,7 +66,10 @@ async def voice_status(request: Request) -> JSONResponse:
 
 
 @router.post("/transcribe")
-async def transcribe_audio(request: Request) -> JSONResponse:
+async def transcribe_audio(
+    request: Request,
+    _user: AuthenticatedUser = Depends(get_current_user),
+) -> JSONResponse:
     settings = request.app.state.settings
     elevenlabs = request.app.state.elevenlabs_client
 
@@ -92,7 +100,11 @@ async def transcribe_audio(request: Request) -> JSONResponse:
 
 
 @router.post("/speak")
-async def speak_text(request: Request, payload: SpeakRequest):
+async def speak_text(
+    request: Request,
+    payload: SpeakRequest,
+    _user: AuthenticatedUser = Depends(get_current_user),
+):
     elevenlabs = request.app.state.elevenlabs_client
 
     try:
@@ -104,12 +116,22 @@ async def speak_text(request: Request, payload: SpeakRequest):
 
 
 @router.post("/explain")
-async def explain_with_ollama(request: Request, payload: ExplainRequest) -> JSONResponse:
+async def explain_with_ollama(
+    request: Request,
+    payload: ExplainRequest,
+    user: AuthenticatedUser = Depends(get_current_user),
+) -> JSONResponse:
+    settings = request.app.state.settings
+    llm_client = getattr(request.app.state, "llm_client", None)
     ollama = request.app.state.voice_ollama_client
     job_manager = request.app.state.job_manager
 
     context_parts: list[str] = []
-    snapshot = job_manager.get_state_snapshot(payload.requestId) if payload.requestId else job_manager.get_state_snapshot()
+    snapshot = (
+        job_manager.get_state_snapshot(payload.requestId, user_id=user.user_id)
+        if payload.requestId
+        else job_manager.get_state_snapshot(user_id=user.user_id)
+    )
     snap_payload = snapshot.get("payload", {}) if isinstance(snapshot, dict) else {}
 
     query = snap_payload.get("query")
@@ -152,8 +174,14 @@ async def explain_with_ollama(request: Request, payload: ExplainRequest) -> JSON
         "Do not use markdown formatting or bullet points."
     )
 
+    use_gemini = (
+        getattr(settings, "dice_llm_provider", "ollama") == "gemini"
+        and isinstance(llm_client, GeminiClient)
+    )
+    active_client = llm_client if use_gemini else ollama
+
     try:
-        answer = await ollama.chat_text(
+        answer = await active_client.chat_text(
             system_prompt=system_prompt,
             user_prompt=user_prompt,
         )
@@ -161,7 +189,7 @@ async def explain_with_ollama(request: Request, payload: ExplainRequest) -> JSON
         return JSONResponse(
             status_code=503,
             content={
-                "code": "OLLAMA_UNAVAILABLE",
+                "code": "GEMINI_UNAVAILABLE" if use_gemini else "OLLAMA_UNAVAILABLE",
                 "message": str(exc),
                 "available": False,
             },

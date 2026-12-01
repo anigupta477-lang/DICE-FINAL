@@ -2,6 +2,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import {
   getOrbPosition,
   getShortcutStatus,
+  getSidecarStatus,
   isSidebarVisible,
   isTauriRuntime,
   onVoiceToggle,
@@ -150,26 +151,32 @@ describe('ResearchClient', () => {
     expect(sockets[0].sent).toHaveLength(7);
     expect(JSON.parse(sockets[0].sent[0])).toEqual({
       type: 'submit_research',
+      commandId: expect.any(String),
       payload: { requestId: 'req-1', query: 'hello', mode: 'voice' },
     });
     expect(JSON.parse(sockets[0].sent[1])).toEqual({
       type: 'save_highlight',
+      commandId: expect.any(String),
       payload: { requestId: 'req-1', sourceId: 's1' },
     });
     expect(JSON.parse(sockets[0].sent[2])).toEqual({
       type: 'add_note',
+      commandId: expect.any(String),
       payload: { requestId: 'req-1', sourceId: 's1', text: 'Check section 2', highlightId: 'h1' },
     });
     expect(JSON.parse(sockets[0].sent[3])).toEqual({
       type: 'next_source',
+      commandId: expect.any(String),
       payload: { requestId: 'req-1' },
     });
     expect(JSON.parse(sockets[0].sent[4])).toEqual({
       type: 'skip_source',
+      commandId: expect.any(String),
       payload: { requestId: 'req-1' },
     });
     expect(JSON.parse(sockets[0].sent[5])).toEqual({
       type: 'stop_research',
+      commandId: expect.any(String),
       payload: { requestId: 'req-1' },
     });
     expect(JSON.parse(sockets[0].sent[6])).toEqual({
@@ -318,6 +325,162 @@ describe('ResearchClient', () => {
     expect(sockets[0].sent).toHaveLength(1);
     expect(JSON.parse(sockets[0].sent[0])).toEqual({ type: 'ping', payload: {} });
   });
+
+  it('appends ?token= when getAccessToken returns a token', async () => {
+    const urls: string[] = [];
+    const client = new ResearchClient({
+      url: 'wss://dice.example/ws/research',
+      getAccessToken: async () => 'jwt-abc-123',
+      createWebSocket: (url) => {
+        urls.push(url);
+        return new MockWebSocket();
+      },
+    });
+
+    client.connect();
+    await vi.runAllTimersAsync();
+    expect(urls).toEqual(['wss://dice.example/ws/research?token=jwt-abc-123']);
+  });
+
+  it('deduplicates and ignores out-of-order events per requestId using seq', () => {
+    const sockets: MockWebSocket[] = [];
+    const client = new ResearchClient({
+      createWebSocket: () => {
+        const ws = new MockWebSocket();
+        sockets.push(ws);
+        return ws;
+      },
+    });
+
+    const events: BackendEvent[] = [];
+    client.onEvent((e) => events.push(e));
+    client.connect();
+    sockets[0].triggerOpen();
+
+    sockets[0].triggerMessage(
+      JSON.stringify({
+        type: 'research.submitted',
+        seq: 1,
+        payload: { requestId: 'req-1', query: 'q1', timestamp: '2026-12-01T12:00:00Z' },
+      }),
+    );
+    // Duplicate seq=1 and out-of-order seq=0 should be ignored
+    sockets[0].triggerMessage(
+      JSON.stringify({
+        type: 'sources.discovered',
+        seq: 1,
+        payload: { requestId: 'req-1', sources: [], timestamp: '2026-12-01T12:00:01Z' },
+      }),
+    );
+    sockets[0].triggerMessage(
+      JSON.stringify({
+        type: 'sources.discovered',
+        seq: 2,
+        payload: { requestId: 'req-1', sources: [], timestamp: '2026-12-01T12:00:02Z' },
+      }),
+    );
+    // Different requestId has its own seq counter
+    sockets[0].triggerMessage(
+      JSON.stringify({
+        type: 'research.submitted',
+        seq: 1,
+        payload: { requestId: 'req-2', query: 'q2', timestamp: '2026-12-01T12:00:03Z' },
+      }),
+    );
+
+    expect(events).toHaveLength(3);
+    expect(client.getLastSeq('req-1')).toBe(2);
+    expect(client.getLastSeq('req-2')).toBe(1);
+  });
+
+  it('automatically sends request_state with activeRequestId and lastSeq on reconnect', () => {
+    const sockets: MockWebSocket[] = [];
+    const client = new ResearchClient({
+      baseReconnectDelayMs: 1000,
+      maxReconnectAttempts: 2,
+      random: () => 0,
+      createWebSocket: () => {
+        const ws = new MockWebSocket();
+        sockets.push(ws);
+        return ws;
+      },
+    });
+
+    client.connect();
+    sockets[0].triggerOpen();
+    client.submitResearch('req-42', 'test query');
+    sockets[0].triggerMessage(
+      JSON.stringify({
+        type: 'sources.discovered',
+        seq: 5,
+        payload: { requestId: 'req-42', sources: [], timestamp: '2026-12-01T12:00:00Z' },
+      }),
+    );
+
+    sockets[0].triggerClose();
+    vi.advanceTimersByTime(1000);
+    expect(sockets).toHaveLength(2);
+    sockets[1].triggerOpen();
+
+    expect(sockets[1].sent).toHaveLength(1);
+    expect(JSON.parse(sockets[1].sent[0])).toEqual({
+      type: 'request_state',
+      payload: { requestId: 'req-42', lastSeq: 5 },
+    });
+  });
+
+  it('parses browser.* and command.ack events and sends browser_result', () => {
+    const sockets: MockWebSocket[] = [];
+    const client = new ResearchClient({
+      createWebSocket: () => {
+        const ws = new MockWebSocket();
+        sockets.push(ws);
+        return ws;
+      },
+    });
+    const events: BackendEvent[] = [];
+    client.onEvent((e) => events.push(e));
+
+    client.connect();
+    sockets[0].triggerOpen();
+
+    sockets[0].triggerMessage(
+      JSON.stringify({
+        type: 'browser.open_source',
+        seq: 3,
+        payload: { requestId: 'req-1', commandId: 'cmd-9', url: 'https://example.com' },
+      }),
+    );
+    sockets[0].triggerMessage(
+      JSON.stringify({
+        type: 'command.ack',
+        payload: { commandId: 'cmd-1', commandType: 'submit_research', status: 'accepted' },
+      }),
+    );
+
+    expect(events.map((e) => e.type)).toEqual(['browser.open_source', 'command.ack']);
+
+    expect(
+      client.sendBrowserResult({
+        requestId: 'req-1',
+        commandId: 'cmd-9',
+        action: 'open_source',
+        ok: true,
+        data: { finalUrl: 'https://example.com/' },
+      }),
+    ).toBe(true);
+    expect(JSON.parse(sockets[0].sent[0])).toEqual({
+      type: 'browser_result',
+      commandId: 'cmd-9',
+      payload: {
+        requestId: 'req-1',
+        commandId: 'cmd-9',
+        action: 'open_source',
+        ok: true,
+        data: { finalUrl: 'https://example.com/' },
+      },
+    });
+  });
 });
 
 describe('desktop.ts safe fallbacks outside Tauri', () => {
@@ -328,6 +491,13 @@ describe('desktop.ts safe fallbacks outside Tauri', () => {
     await expect(getShortcutStatus()).resolves.toEqual({
       shortcut: 'Alt+Space',
       registered: false,
+      error: null,
+    });
+    await expect(getSidecarStatus()).resolves.toEqual({
+      ready: false,
+      url: 'http://127.0.0.1:8765',
+      token: '',
+      managed: false,
       error: null,
     });
     const unlisten = await onVoiceToggle(() => {});

@@ -1,4 +1,10 @@
-export const DEFAULT_BACKEND_HTTP_URL = 'http://127.0.0.1:8000';
+import {
+  DEFAULT_BACKEND_HTTP_URL as AUTH_DEFAULT_BACKEND_HTTP_URL,
+  getAccessToken,
+  resolveBackendHttpUrl,
+} from './authClient';
+
+export const DEFAULT_BACKEND_HTTP_URL = AUTH_DEFAULT_BACKEND_HTTP_URL;
 
 export class VoiceClientError extends Error {
   public readonly code: string;
@@ -54,6 +60,7 @@ export interface VoiceClientOptions {
   baseUrl?: string;
   fetchImpl?: typeof fetch;
   timeouts?: Partial<VoiceTimeouts>;
+  getAccessToken?: () => Promise<string | null> | string | null;
 }
 
 /** Run a request that is aborted by the caller's signal and fails with VOICE_TIMEOUT when slow. */
@@ -89,14 +96,14 @@ function withDeadline<T>(
 
 export function deriveHttpUrlFromWs(wsUrl?: string): string {
   if (!wsUrl) {
-    return DEFAULT_BACKEND_HTTP_URL;
+    return resolveBackendHttpUrl();
   }
   try {
     const parsed = new URL(wsUrl);
     const protocol = parsed.protocol === 'wss:' ? 'https:' : 'http:';
     return `${protocol}//${parsed.host}`;
   } catch {
-    return DEFAULT_BACKEND_HTTP_URL;
+    return resolveBackendHttpUrl();
   }
 }
 
@@ -141,15 +148,27 @@ export class VoiceClient {
   private readonly baseUrl: string;
   private readonly fetchImpl: typeof fetch;
   private readonly timeouts: VoiceTimeouts;
+  private readonly getAccessTokenFn: () => Promise<string | null> | string | null;
 
   constructor(options: VoiceClientOptions = {}) {
-    this.baseUrl = (options.baseUrl ?? DEFAULT_BACKEND_HTTP_URL).replace(/\/+$/, '');
+    this.baseUrl = (options.baseUrl ?? resolveBackendHttpUrl()).replace(/\/+$/, '');
     this.fetchImpl = options.fetchImpl ?? ((input, init) => fetch(input, init));
     this.timeouts = { ...DEFAULT_TIMEOUTS, ...options.timeouts };
+    this.getAccessTokenFn = options.getAccessToken ?? getAccessToken;
+  }
+
+  private async authHeaders(): Promise<Record<string, string>> {
+    try {
+      const token = await this.getAccessTokenFn();
+      return token ? { Authorization: `Bearer ${token}` } : {};
+    } catch {
+      return {};
+    }
   }
 
   async getStatus(): Promise<VoiceBackendStatus> {
-    const response = await this.fetchImpl(`${this.baseUrl}/api/voice/status`);
+    const headers = await this.authHeaders();
+    const response = await this.fetchImpl(`${this.baseUrl}/api/voice/status`, { headers });
     if (!response.ok) {
       throw await parseErrorResponse(response, 'VOICE_STATUS_ERROR');
     }
@@ -168,11 +187,13 @@ export class VoiceClient {
     signal: AbortSignal,
   ): Promise<TranscribeResult> {
     const resolvedMime = (mimeType || audio.type || 'audio/webm').split(';')[0].trim() || 'audio/webm';
+    const auth = await this.authHeaders();
     let response: Response;
     try {
       response = await this.fetchImpl(`${this.baseUrl}/api/voice/transcribe`, {
         method: 'POST',
         headers: {
+          ...auth,
           'Content-Type': resolvedMime,
           'X-Audio-Filename': extensionForMime(resolvedMime),
         },
@@ -200,11 +221,12 @@ export class VoiceClient {
   }
 
   private async requestSpeech(text: string, signal: AbortSignal): Promise<Blob> {
+    const auth = await this.authHeaders();
     let response: Response;
     try {
       response = await this.fetchImpl(`${this.baseUrl}/api/voice/speak`, {
         method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
+        headers: { ...auth, 'Content-Type': 'application/json' },
         body: JSON.stringify({ text }),
         signal,
       });
@@ -235,11 +257,12 @@ export class VoiceClient {
     payload: ExplainPayload,
     signal: AbortSignal,
   ): Promise<ExplainResult> {
+    const auth = await this.authHeaders();
     let response: Response;
     try {
       response = await this.fetchImpl(`${this.baseUrl}/api/voice/explain`, {
         method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
+        headers: { ...auth, 'Content-Type': 'application/json' },
         body: JSON.stringify(payload),
         signal,
       });

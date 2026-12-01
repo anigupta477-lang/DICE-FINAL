@@ -16,8 +16,10 @@ class JobRecord:
 
     request_id: str
     query: str
+    user_id: str = "local"
     mode: Literal["voice", "text"] = "text"
     state: ResearchState = "discovering"
+    last_seq: int = 0
     created_at: str = field(default_factory=utc_now_iso)
     updated_at: str = field(default_factory=utc_now_iso)
     sources: list[SourceItem] = field(default_factory=list)

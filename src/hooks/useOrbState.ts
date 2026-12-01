@@ -25,6 +25,8 @@ import {
   type ResearchCommandMessage,
 } from '../services/desktop';
 import { ResearchClient } from '../services/researchClient';
+import { getAccessToken, resolveBackendWsUrl } from '../services/authClient';
+import { SidecarClient, SidecarClientError } from '../services/sidecarClient';
 import {
   buildExplainFallback,
   parseVoiceCommand,
@@ -53,6 +55,7 @@ export interface UseOrbStateOptions {
   autoConnect?: boolean;
   clientFactory?: () => ResearchClient;
   voiceClientFactory?: () => VoiceClient;
+  sidecarClientFactory?: () => SidecarClient;
   audioRecorderFactory?: () => AudioRecorder;
   audioPlayerFactory?: () => VoiceAudioPlayer;
 }
@@ -91,6 +94,7 @@ export function useOrbState(options: UseOrbStateOptions = {}): UseOrbStateResult
     autoConnect = true,
     clientFactory,
     voiceClientFactory,
+    sidecarClientFactory,
     audioRecorderFactory,
     audioPlayerFactory,
   } = options;
@@ -100,6 +104,7 @@ export function useOrbState(options: UseOrbStateOptions = {}): UseOrbStateResult
 
   const clientRef = useRef<ResearchClient | null>(null);
   const voiceClientRef = useRef<VoiceClient | null>(null);
+  const sidecarClientRef = useRef<SidecarClient | null>(null);
   const audioRecorderRef = useRef<AudioRecorder | null>(null);
   const audioPlayerRef = useRef<VoiceAudioPlayer | null>(null);
   const ttsAbortRef = useRef<AbortController | null>(null);
@@ -113,12 +118,17 @@ export function useOrbState(options: UseOrbStateOptions = {}): UseOrbStateResult
 
   if (role === 'orb') {
     if (!clientRef.current) {
-      clientRef.current = clientFactory ? clientFactory() : new ResearchClient({ url: wsUrl });
+      clientRef.current = clientFactory
+        ? clientFactory()
+        : new ResearchClient({ url: wsUrl ?? resolveBackendWsUrl(), getAccessToken });
     }
     if (!voiceClientRef.current) {
       voiceClientRef.current = voiceClientFactory
         ? voiceClientFactory()
-        : new VoiceClient({ baseUrl: deriveHttpUrlFromWs(wsUrl) });
+        : new VoiceClient({ baseUrl: deriveHttpUrlFromWs(wsUrl), getAccessToken });
+    }
+    if (!sidecarClientRef.current) {
+      sidecarClientRef.current = sidecarClientFactory ? sidecarClientFactory() : new SidecarClient();
     }
     if (!audioRecorderRef.current) {
       audioRecorderRef.current = audioRecorderFactory
@@ -307,6 +317,91 @@ export function useOrbState(options: UseOrbStateOptions = {}): UseOrbStateResult
       }
     },
     [role, speakText],
+  );
+
+  const handleBrowserBackendEvent = useCallback(
+    (event: BackendEvent) => {
+      if (role !== 'orb') return;
+      const client = clientRef.current;
+      const sidecar = sidecarClientRef.current;
+      if (!client || !sidecar) return;
+
+      if (event.type === 'browser.open_source') {
+        const { requestId, commandId, url } = event.payload;
+        void sidecar
+          .openSource(url)
+          .then((result) => {
+            client.sendBrowserResult({
+              requestId,
+              commandId,
+              action: 'open_source',
+              ok: true,
+              data: { ...result },
+            });
+          })
+          .catch((err: unknown) => {
+            client.sendBrowserResult({
+              requestId,
+              commandId,
+              action: 'open_source',
+              ok: false,
+              errorCode: err instanceof SidecarClientError ? err.code : 'SOURCE_OPEN_FAILED',
+              errorMessage: err instanceof Error ? err.message : 'Failed to open source.',
+            });
+          });
+      } else if (event.type === 'browser.capture_selection') {
+        const { requestId, commandId } = event.payload;
+        void sidecar
+          .captureSelection()
+          .then((result) => {
+            client.sendBrowserResult({
+              requestId,
+              commandId,
+              action: 'capture_selection',
+              ok: true,
+              data: { ...result },
+            });
+          })
+          .catch((err: unknown) => {
+            client.sendBrowserResult({
+              requestId,
+              commandId,
+              action: 'capture_selection',
+              ok: false,
+              errorCode: err instanceof SidecarClientError ? err.code : 'CAPTURE_SELECTION_FAILED',
+              errorMessage: err instanceof Error ? err.message : 'Failed to capture selection.',
+            });
+          });
+      } else if (event.type === 'browser.close') {
+        const { requestId, commandId } = event.payload;
+        void sidecar
+          .closeBrowser()
+          .then((result) => {
+            if (commandId) {
+              client.sendBrowserResult({
+                requestId,
+                commandId,
+                action: 'close',
+                ok: true,
+                data: { ...result },
+              });
+            }
+          })
+          .catch((err: unknown) => {
+            if (commandId) {
+              client.sendBrowserResult({
+                requestId,
+                commandId,
+                action: 'close',
+                ok: false,
+                errorCode: err instanceof SidecarClientError ? err.code : 'BROWSER_CLOSE_FAILED',
+                errorMessage: err instanceof Error ? err.message : 'Failed to close browser.',
+              });
+            }
+          });
+      }
+    },
+    [role],
   );
 
   const setVoiceState = useCallback(
@@ -543,8 +638,9 @@ export function useOrbState(options: UseOrbStateOptions = {}): UseOrbStateResult
       unsubStatus = client.onStatusChange((status, error) => {
         if (active) {
           dispatchAndSync({ type: 'SET_CONNECTION_STATUS', status, error });
-          if (status === 'connected' && stateRef.current.research.requestId) {
-            client.requestState(stateRef.current.research.requestId);
+          const reqId = stateRef.current.research.requestId;
+          if (status === 'connected' && reqId) {
+            client.requestState(reqId, client.getLastSeq(reqId));
           }
         }
       });
@@ -552,6 +648,7 @@ export function useOrbState(options: UseOrbStateOptions = {}): UseOrbStateResult
         if (active) {
           dispatchAndSync({ type: 'BACKEND_EVENT', event });
           handleVoiceBackendEvent(event);
+          handleBrowserBackendEvent(event);
         }
       });
 
@@ -613,6 +710,7 @@ export function useOrbState(options: UseOrbStateOptions = {}): UseOrbStateResult
     autoConnect,
     cancelVoiceSession,
     dispatchAndSync,
+    handleBrowserBackendEvent,
     handleVoiceBackendEvent,
     role,
     stopSpeakingInternal,

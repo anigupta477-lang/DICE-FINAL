@@ -28,6 +28,18 @@ class Settings(BaseSettings):
     dice_research_engine_mode: Literal["real", "mock"] = "real"
     dice_research_engine_module: str = "research:run_research"
     dice_llm_provider: Literal["ollama", "bedrock", "gemini"] = "ollama"
+    dice_env: Literal["development", "production"] = "development"
+    dice_storage_backend: Literal["file", "postgres", "supabase"] = "file"
+    dice_browser_mode: Literal["local", "remote"] = "local"
+    dice_auth_required: bool = False
+    dice_allowed_origins: str = ""
+    dice_remote_browser_timeout_seconds: float = Field(default=30.0, gt=0)
+
+    database_url: str = ""
+    supabase_url: str = ""
+    supabase_jwt_secret: str = ""
+    supabase_jwks_url: str = ""
+    supabase_jwt_audience: str = "authenticated"
 
     ollama_base_url: str = "http://127.0.0.1:11434"
     ollama_model: str = ""
@@ -72,7 +84,7 @@ class Settings(BaseSettings):
         parsed = int(value)
         return max(1, min(6, parsed))
 
-    @field_validator("ollama_base_url", "elevenlabs_base_url")
+    @field_validator("ollama_base_url", "elevenlabs_base_url", "supabase_url")
     @classmethod
     def _strip_trailing_slash(cls, value: str) -> str:
         return value.rstrip("/")

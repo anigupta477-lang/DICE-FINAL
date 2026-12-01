@@ -56,6 +56,7 @@ class SubmitResearchPayload(BaseModel):
     requestId: str
     query: str
     mode: Literal["voice", "text"] = "text"
+    commandId: str | None = None
 
     @field_validator("requestId", "query")
     @classmethod
@@ -65,6 +66,7 @@ class SubmitResearchPayload(BaseModel):
 
 class RequestIdPayload(BaseModel):
     requestId: str
+    commandId: str | None = None
 
     @field_validator("requestId")
     @classmethod
@@ -75,6 +77,7 @@ class RequestIdPayload(BaseModel):
 class SaveHighlightPayload(BaseModel):
     requestId: str
     sourceId: str | None = None
+    commandId: str | None = None
 
     @field_validator("requestId")
     @classmethod
@@ -95,6 +98,7 @@ class AddNotePayload(BaseModel):
     sourceId: str
     text: str
     highlightId: str | None = None
+    commandId: str | None = None
 
     @field_validator("requestId", "sourceId")
     @classmethod
@@ -118,6 +122,7 @@ class AddNotePayload(BaseModel):
 
 class RequestStatePayload(BaseModel):
     requestId: str | None = None
+    lastSeq: int | None = None
 
     @field_validator("requestId")
     @classmethod
@@ -126,6 +131,21 @@ class RequestStatePayload(BaseModel):
             return None
         stripped = value.strip()
         return stripped or None
+
+
+class BrowserResultPayload(BaseModel):
+    requestId: str
+    commandId: str
+    action: Literal["open_source", "capture_selection", "close"]
+    ok: bool
+    data: dict[str, Any] | None = None
+    errorCode: str | None = None
+    errorMessage: str | None = None
+
+    @field_validator("requestId", "commandId")
+    @classmethod
+    def _non_empty_ids(cls, value: str) -> str:
+        return _strip_non_empty(value)
 
 
 class PingPayload(BaseModel):
@@ -172,6 +192,11 @@ class PingCommand(BaseModel):
     payload: PingPayload = Field(default_factory=PingPayload)
 
 
+class BrowserResultCommand(BaseModel):
+    type: Literal["browser_result"]
+    payload: BrowserResultPayload
+
+
 ClientCommand = Annotated[
     Union[
         SubmitResearchCommand,
@@ -182,6 +207,7 @@ ClientCommand = Annotated[
         StopResearchCommand,
         RequestStateCommand,
         PingCommand,
+        BrowserResultCommand,
     ],
     Field(discriminator="type"),
 ]
@@ -512,3 +538,68 @@ def make_error(
     if command is not None:
         payload["command"] = command
     return {"type": "error", "payload": payload}
+
+
+def make_browser_open_source(
+    request_id: str,
+    command_id: str,
+    url: str,
+    timestamp: str | None = None,
+) -> dict[str, Any]:
+    return {
+        "type": "browser.open_source",
+        "payload": {
+            "requestId": request_id,
+            "commandId": command_id,
+            "url": url,
+            "timestamp": timestamp or utc_now_iso(),
+        },
+    }
+
+
+def make_browser_capture_selection(
+    request_id: str,
+    command_id: str,
+    timestamp: str | None = None,
+) -> dict[str, Any]:
+    return {
+        "type": "browser.capture_selection",
+        "payload": {
+            "requestId": request_id,
+            "commandId": command_id,
+            "timestamp": timestamp or utc_now_iso(),
+        },
+    }
+
+
+def make_browser_close(
+    request_id: str,
+    command_id: str,
+    timestamp: str | None = None,
+) -> dict[str, Any]:
+    return {
+        "type": "browser.close",
+        "payload": {
+            "requestId": request_id,
+            "commandId": command_id,
+            "timestamp": timestamp or utc_now_iso(),
+        },
+    }
+
+
+def make_command_ack(
+    command_id: str,
+    command: str,
+    request_id: str | None = None,
+    status: str = "accepted",
+    timestamp: str | None = None,
+) -> dict[str, Any]:
+    payload: dict[str, Any] = {
+        "commandId": command_id,
+        "command": command,
+        "status": status,
+        "timestamp": timestamp or utc_now_iso(),
+    }
+    if request_id is not None:
+        payload["requestId"] = request_id
+    return {"type": "command.ack", "payload": payload}

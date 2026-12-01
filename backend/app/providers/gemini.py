@@ -110,15 +110,15 @@ class GeminiClient:
                 error="Gemini API unreachable",
             )
 
-    async def chat_json(
+    async def _generate_content(
         self,
         *,
         system_prompt: str,
         user_prompt: str,
         model: str | None = None,
         cancel_event: asyncio.Event | None = None,
-    ) -> dict[str, Any]:
-        """Execute a JSON-formatted generateContent call against Google AI Studio."""
+        response_mime_type: str | None = None,
+    ) -> str:
         api_key = self.settings.gemini_api_key.strip()
         if not api_key:
             raise OllamaConfigError("GEMINI_API_KEY is not configured")
@@ -130,14 +130,17 @@ class GeminiClient:
         if cancel_event is not None and cancel_event.is_set():
             raise asyncio.CancelledError("Job cancelled before Gemini request")
 
+        generation_config: dict[str, Any] = {
+            "temperature": self.settings.gemini_temperature,
+            "maxOutputTokens": self.settings.gemini_max_output_tokens,
+        }
+        if response_mime_type is not None:
+            generation_config["responseMimeType"] = response_mime_type
+
         payload = {
             "systemInstruction": {"parts": [{"text": system_prompt}]},
             "contents": [{"role": "user", "parts": [{"text": user_prompt}]}],
-            "generationConfig": {
-                "temperature": self.settings.gemini_temperature,
-                "maxOutputTokens": self.settings.gemini_max_output_tokens,
-                "responseMimeType": "application/json",
-            },
+            "generationConfig": generation_config,
         }
 
         try:
@@ -174,7 +177,24 @@ class GeminiClient:
 
         if not content:
             raise OllamaResponseError("Gemini returned empty message content")
+        return content
 
+    async def chat_json(
+        self,
+        *,
+        system_prompt: str,
+        user_prompt: str,
+        model: str | None = None,
+        cancel_event: asyncio.Event | None = None,
+    ) -> dict[str, Any]:
+        """Execute a JSON-formatted generateContent call against Google AI Studio."""
+        content = await self._generate_content(
+            system_prompt=system_prompt,
+            user_prompt=user_prompt,
+            model=model,
+            cancel_event=cancel_event,
+            response_mime_type="application/json",
+        )
         try:
             parsed = json.loads(_strip_json_fences(content))
         except json.JSONDecodeError as exc:
@@ -183,6 +203,23 @@ class GeminiClient:
         if not isinstance(parsed, dict):
             raise OllamaResponseError("Gemini JSON response must be an object")
         return parsed
+
+    async def chat_text(
+        self,
+        *,
+        system_prompt: str,
+        user_prompt: str,
+        model: str | None = None,
+        cancel_event: asyncio.Event | None = None,
+    ) -> str:
+        """Execute a plain-text generateContent call against Google AI Studio."""
+        return await self._generate_content(
+            system_prompt=system_prompt,
+            user_prompt=user_prompt,
+            model=model,
+            cancel_event=cancel_event,
+            response_mime_type=None,
+        )
 
     async def _post_with_cancel(
         self,

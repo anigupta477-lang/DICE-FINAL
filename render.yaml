@@ -1,0 +1,48 @@
+services:
+  - type: web
+    name: dice-backend
+    runtime: docker
+    plan: free
+    dockerfilePath: ./backend/Dockerfile
+    dockerContext: ./backend
+    healthCheckPath: /health
+    envVars:
+      # Non-secret production defaults
+      - key: DICE_ENV
+        value: production
+      - key: DICE_STORAGE_BACKEND
+        value: supabase
+      - key: DICE_BROWSER_MODE
+        value: remote
+      - key: DICE_AUTH_REQUIRED
+        value: "true"
+      - key: DICE_LLM_PROVIDER
+        value: gemini
+      - key: DICE_RESEARCH_ENGINE_MODE
+        value: real
+      - key: GEMINI_MODEL
+        value: gemini-flash-lite-latest
+      - key: ELEVENLABS_STT_MODEL
+        value: scribe_v3
+      - key: ELEVENLABS_TTS_MODEL
+        value: eleven_flash_v2_5
+
+      # Secrets & deployment-specific configuration (set in Render Dashboard)
+      - key: DATABASE_URL
+        sync: false
+      - key: SUPABASE_URL
+        sync: false
+      - key: SUPABASE_JWT_SECRET
+        sync: false
+      - key: SUPABASE_JWKS_URL
+        sync: false
+      - key: DICE_ALLOWED_ORIGINS
+        sync: false
+      - key: GEMINI_API_KEY
+        sync: false
+      - key: TAVILY_API_KEY
+        sync: false
+      - key: ELEVENLABS_API_KEY
+        sync: false
+      - key: ELEVENLABS_VOICE_ID
+        sync: false
