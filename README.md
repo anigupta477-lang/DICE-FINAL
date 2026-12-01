@@ -72,7 +72,7 @@ npm test
 
 | Layer | Technologies |
 | --- | --- |
-| **Languages** | Python (74 files), TypeScript (18 files), Rust (7 files), YAML (4 files), CSS (3 files) |
+| **Languages** | Python (74 files), TypeScript (21 files), Rust (8 files), YAML (4 files), CSS (4 files) |
 | **Frameworks** | FastAPI, Pydantic, React, Starlette, Vite |
 | **Libraries** | pytest |
 | **Tooling & CI** | GitHub Actions, pre-commit, Git Hooks |
@@ -176,10 +176,10 @@ DICE-FINAL/
 
 Recent changes classified with wHACKiest commit prefixes:
 
-- **`whack`**: transition DICE to human-in-the-loop research workspace; configure economic AWS Bedrock Nova Micro provider; increase Ollama timeout, add workflow logbook and implicit state machines
+- **`whack`**: add RAM monitor for app, backend and browser memory; transition DICE to human-in-the-loop research workspace; configure economic AWS Bedrock Nova Micro provider
+- **`unbreak`**: reject next/skip before a source is active; propagate structured research errors and align backend integration config
 - **`scribble`**: update personalized README [skip ci]; update personalized README [skip ci]; update personalized README [skip ci]
 - **`checkpoint`**: add connection, IPC, requestId, and workflow integration tests
-- **`unbreak`**: propagate structured research errors and align backend integration config
 <!-- whackiest:section:recent-activity:end -->
 
 ## Development
