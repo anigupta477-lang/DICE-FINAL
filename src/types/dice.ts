@@ -145,6 +145,9 @@ export type ClientCommand =
       payload: {
         requestId: string;
       };
+    }
+  | {
+      type: 'ping';
     };
 
 export type BackendEvent =
@@ -254,6 +257,22 @@ export type BackendEvent =
         resumedState?: ResearchState;
         timestamp: string;
       };
+    }
+  | {
+      type: 'pong';
+      payload: {
+        timestamp: string;
+      };
+    }
+  | {
+      type: 'error';
+      payload: {
+        code: string;
+        message: string;
+        requestId?: string;
+        command?: string;
+        timestamp: string;
+      };
     };
 
 // ============================================================================
@@ -358,6 +377,7 @@ export function deriveOrbVisualState(state: DiceAppState): OrbVisualState {
       return 'completed';
     case 'idle':
     case 'interrupted':
+      return state.connectionStatus === 'error' ? 'error' : 'idle';
     default:
       return 'idle';
   }
@@ -381,28 +401,56 @@ function appendActivityLog(
 }
 
 function reduceBackendEvent(state: DiceAppState, event: BackendEvent): DiceAppState {
-  switch (event.type) {
-    case 'research.submitted': {
-      const { requestId, query, timestamp } = event.payload;
-      return withDerivedOrb({
+  if (event.type === 'pong' || event.type === 'error') {
+    return state;
+  }
+
+  if (event.type === 'research.submitted') {
+    const { requestId, query, timestamp } = event.payload;
+    if (state.research.requestId === requestId && state.research.state !== 'idle') {
+      return {
         ...state,
-        listening: false,
-        agents: createInitialAgents(timestamp),
-        activityLog: [],
         research: {
-          ...createInitialResearchState(),
-          requestId,
-          query,
-          state: 'request_submitted',
-          currentStep: 'Request submitted',
-          startedAt: timestamp,
+          ...state.research,
           updatedAt: timestamp,
         },
-      });
+      };
     }
 
+    return withDerivedOrb({
+      ...state,
+      listening: false,
+      agents: createInitialAgents(timestamp),
+      activityLog: [],
+      research: {
+        ...createInitialResearchState(),
+        requestId,
+        query,
+        state: 'request_submitted',
+        currentStep: 'Request submitted',
+        startedAt: timestamp,
+        updatedAt: timestamp,
+      },
+    });
+  }
+
+  if (!state.research.requestId || event.payload.requestId !== state.research.requestId) {
+    return state;
+  }
+
+  switch (event.type) {
     case 'agent.status': {
       const { agentId, label, status, detail, timestamp } = event.payload;
+      const existing = state.agents[agentId];
+      if (
+        existing &&
+        existing.status === status &&
+        existing.detail === detail &&
+        existing.timestamp === timestamp
+      ) {
+        return state;
+      }
+
       const item: AgentActivityItem = {
         id: `${agentId}-${timestamp}-${state.activityLog.length}`,
         agentId,
@@ -629,11 +677,11 @@ export function reduceDiceState(state: DiceAppState, action: DiceAction): DiceAp
       };
 
     case 'SET_CONNECTION_STATUS':
-      return {
+      return withDerivedOrb({
         ...state,
         connectionStatus: action.status,
         connectionError: action.error ?? (action.status === 'connected' ? null : state.connectionError),
-      };
+      });
 
     case 'SET_SHORTCUT_STATUS':
       return {

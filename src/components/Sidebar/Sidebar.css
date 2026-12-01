@@ -456,6 +456,20 @@
   background: var(--dice-accent-error);
 }
 
+.dice-progress-failed {
+  color: var(--dice-accent-error);
+}
+
+.dice-progress-step {
+  margin: 0;
+  font-size: 11px;
+  line-height: 1.3;
+  color: var(--dice-ink-muted);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
 /* Findings (only internally scrollable region) */
 .dice-findings-section {
   flex: 1;
@@ -515,6 +529,46 @@
   color: var(--dice-accent-error);
   font-size: 11.5px;
   line-height: 1.35;
+}
+
+.dice-validation-banner {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  padding: 6px 8px;
+  border-radius: 8px;
+  font-size: 11px;
+  line-height: 1.35;
+  background: var(--dice-surface-muted);
+  border: 1px solid var(--dice-border-subtle);
+  color: var(--dice-ink-secondary);
+}
+
+.dice-validation-banner--passed {
+  background: rgba(47, 163, 107, 0.08);
+  border-color: rgba(47, 163, 107, 0.2);
+  color: var(--dice-accent-success);
+}
+
+.dice-validation-banner--flagged {
+  background: rgba(217, 146, 38, 0.1);
+  border-color: rgba(217, 146, 38, 0.28);
+  color: #a66a08;
+}
+
+.dice-validation-banner--failed {
+  background: rgba(224, 109, 83, 0.08);
+  border-color: rgba(224, 109, 83, 0.22);
+  color: var(--dice-accent-error);
+}
+
+.dice-validation-status {
+  font-weight: 600;
+  text-transform: capitalize;
+}
+
+.dice-validation-notes {
+  color: var(--dice-ink-secondary);
 }
 
 .dice-final-answer {
@@ -579,10 +633,26 @@
 
 .dice-citation-item {
   display: flex;
+  flex-direction: column;
+  align-items: stretch;
+  gap: 2px;
+  font-size: 11px;
+}
+
+.dice-citation-row {
+  display: flex;
   align-items: center;
   justify-content: space-between;
   gap: 8px;
-  font-size: 11px;
+}
+
+.dice-citation-quote {
+  margin: 0;
+  padding-left: 7px;
+  border-left: 2px solid var(--dice-border-hairline);
+  font-size: 10.5px;
+  line-height: 1.35;
+  color: var(--dice-ink-secondary);
 }
 
 .dice-citation-link {
