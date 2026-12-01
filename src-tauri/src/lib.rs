@@ -1,13 +1,15 @@
+mod backend;
 mod position;
 mod shortcuts;
 mod windows;
 
+use backend::{get_backend_status, BackendState};
 use position::{get_orb_position, restore_orb_position, save_orb_position, schedule_orb_position_save, PositionState};
 use shortcuts::{get_shortcut_status, init_voice_shortcut, update_voice_shortcut, ShortcutState};
 use tauri::{Manager, WindowEvent};
 use windows::{
-    broadcast_state, hide_sidebar, hide_sidebar_internal, is_sidebar_visible,
-    open_sidebar_near_orb, toggle_sidebar, SidebarState,
+    broadcast_state, dispatch_research_command, hide_sidebar, hide_sidebar_internal,
+    is_sidebar_visible, open_sidebar_near_orb, request_state_sync, toggle_sidebar, SidebarState,
 };
 
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
@@ -17,6 +19,7 @@ pub fn run() {
         .manage(PositionState::default())
         .manage(SidebarState::default())
         .manage(ShortcutState::default())
+        .manage(BackendState::default())
         .invoke_handler(tauri::generate_handler![
             get_orb_position,
             save_orb_position,
@@ -25,6 +28,9 @@ pub fn run() {
             hide_sidebar,
             is_sidebar_visible,
             broadcast_state,
+            dispatch_research_command,
+            request_state_sync,
+            get_backend_status,
             get_shortcut_status,
             update_voice_shortcut,
         ])
@@ -37,6 +43,8 @@ pub fn run() {
 
             let shortcut_state = app.state::<ShortcutState>();
             init_voice_shortcut(app_handle, &shortcut_state);
+
+            backend::start_backend_if_needed(app_handle.clone());
 
             Ok(())
         })
@@ -64,6 +72,11 @@ pub fn run() {
                 }
             }
         })
-        .run(tauri::generate_context!())
-        .expect("error while running DICE Tauri application");
+        .build(tauri::generate_context!())
+        .expect("error while building DICE Tauri application")
+        .run(|app_handle, event| {
+            if let tauri::RunEvent::Exit = event {
+                backend::shutdown_backend(app_handle);
+            }
+        });
 }
