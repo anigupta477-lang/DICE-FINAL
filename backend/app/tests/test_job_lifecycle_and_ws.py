@@ -260,3 +260,70 @@ def test_reconnect_and_request_state_idempotent_no_duplicates(tmp_path: Path) ->
             cancel_msgs = _recv_until(ws2, "research.cancelled")
             assert cancel_msgs[-1]["payload"]["requestId"] == "req-reconn"
             assert browser.closed is True
+
+
+class _GatedBrowserEngine(_FakeResearchEngine):
+    def __init__(self, browser: _FakeInteractiveBrowser, allow_open: asyncio.Event) -> None:
+        super().__init__(browser)
+        self.allow_open = allow_open
+
+    async def open_browser_session(self) -> _FakeInteractiveBrowser:
+        await self.allow_open.wait()
+        return self.browser
+
+
+def test_early_review_commands_before_active_source_return_error_without_mutating_state(
+    tmp_path: Path,
+) -> None:
+    cfg = Settings(
+        _env_file=None,
+        dice_sessions_dir=str(tmp_path / "sessions"),
+        dice_logbook_path=str(tmp_path / "logs" / "logbook.jsonl"),
+        dice_synthesis_enabled=False,
+    )
+    browser = _FakeInteractiveBrowser()
+    browser.selections.append("Valid highlight after open.")
+    allow_open = asyncio.Event()
+    engine = _GatedBrowserEngine(browser, allow_open)
+    app = create_app(settings=cfg, research_engine=engine)  # type: ignore[arg-type]
+
+    with TestClient(app) as client:
+        with client.websocket_connect("/ws/research") as ws:
+            ws.send_json(
+                {
+                    "type": "submit_research",
+                    "payload": {"requestId": "req-early-cmd", "query": "Early command race"},
+                }
+            )
+            _recv_until(ws, "source.queue_ready")
+
+            for cmd in ("next_source", "skip_source", "save_highlight"):
+                ws.send_json({"type": cmd, "payload": {"requestId": "req-early-cmd"}})
+                err_msg = _recv_until(ws, "error")[-1]
+                assert err_msg["payload"]["code"] == "INVALID_STATE"
+                assert err_msg["payload"]["requestId"] == "req-early-cmd"
+                assert err_msg["payload"]["command"] == cmd
+
+            ws.send_json({"type": "request_state", "payload": {"requestId": "req-early-cmd"}})
+            state_msg = _recv_until(ws, "research.state")[-1]
+            assert state_msg["payload"]["state"] == "awaiting_review"
+            assert state_msg["payload"]["activeSourceId"] is None
+            assert all(s["status"] == "queued" for s in state_msg["payload"]["sources"])
+
+            # Unblock browser open and verify commands work once a source is active
+            allow_open.set()
+            active_msg = _recv_until(ws, "source.active_changed")[-1]
+            assert active_msg["payload"]["sourceId"] == "src-1"
+
+            ws.send_json({"type": "save_highlight", "payload": {"requestId": "req-early-cmd"}})
+            _recv_until(ws, "highlight.saved")
+
+            ws.send_json({"type": "next_source", "payload": {"requestId": "req-early-cmd"}})
+            _recv_until(ws, "source.active_changed")
+
+            ws.send_json({"type": "skip_source", "payload": {"requestId": "req-early-cmd"}})
+            _recv_until(ws, "source.active_changed")
+
+            ws.send_json({"type": "next_source", "payload": {"requestId": "req-early-cmd"}})
+            completed_msg = _recv_until(ws, "research.completed")[-1]
+            assert completed_msg["payload"]["requestId"] == "req-early-cmd"
