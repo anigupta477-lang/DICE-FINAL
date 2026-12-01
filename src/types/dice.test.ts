@@ -35,10 +35,10 @@ describe('deriveOrbVisualState & reduceDiceState', () => {
     ).toBe('processing');
     expect(
       deriveOrbVisualState({ ...base, research: { ...base.research, state: 'awaiting_review' } }),
-    ).toBe('working');
+    ).toBe('review');
     expect(
       deriveOrbVisualState({ ...base, research: { ...base.research, state: 'reviewing' } }),
-    ).toBe('working');
+    ).toBe('review');
     expect(
       deriveOrbVisualState({ ...base, research: { ...base.research, state: 'completed' } }),
     ).toBe('completed');
@@ -121,7 +121,7 @@ describe('deriveOrbVisualState & reduceDiceState', () => {
       },
     });
     expect(state.research.state).toBe('awaiting_review');
-    expect(state.orbVisualState).toBe('working');
+    expect(state.orbVisualState).toBe('review');
 
     // 4. source.active_changed -> reviewing
     state = reduceDiceState(state, {

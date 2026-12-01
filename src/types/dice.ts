@@ -3,6 +3,7 @@ export type OrbVisualState =
   | 'listening'
   | 'processing'
   | 'working'
+  | 'review'
   | 'speaking'
   | 'completed'
   | 'error';
@@ -555,7 +556,7 @@ export function deriveOrbVisualState(state: DiceAppState): OrbVisualState {
       return 'processing';
     case 'awaiting_review':
     case 'reviewing':
-      return 'working';
+      return 'review';
     case 'completed':
       return 'completed';
     case 'idle':
