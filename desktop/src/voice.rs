@@ -1,0 +1,1388 @@
+//! Voice: command parsing, microphone capture, WAV encoding, backend STT/TTS/explain
+//! calls and speech playback.
+//!
+//! Ports the old TS services (`voiceCommands`, `silenceDetector`, `audioRecorder`,
+//! `voiceClient`, `audioLevelMeter`) to native Rust.
+//!
+//! # Integration
+//! * Add [`subscription`] to the app's subscriptions; it yields every [`VoiceEvent`]
+//!   from both the [`Recorder`] and the [`Speaker`] (single shared channel).
+//! * Start recording with [`Recorder::start`]. On [`VoiceEvent::AutoStopped`] (or when the
+//!   user stops manually) call [`Recorder::stop`], then [`encode_wav`] and run the blocking
+//!   [`transcribe`] on a worker (`tokio::task::spawn_blocking`).
+//! * Feed the transcript to [`parse_command`].
+//! * Speak replies with [`Speaker::speak`]; watch for [`VoiceEvent::SpeakingStarted`] /
+//!   [`VoiceEvent::SpeakingFinished`].
+//!
+//! All blocking HTTP functions must be called off the UI thread. Every failure is a
+//! readable `String`; nothing in here panics on missing hardware or permissions.
+
+use futures::channel::mpsc;
+use futures::StreamExt;
+use iced::Subscription;
+use rodio::Source;
+use std::io::{Cursor, Read};
+use std::panic::{catch_unwind, AssertUnwindSafe};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{Arc, LazyLock, Mutex};
+use std::time::Duration;
+
+// ---------------------------------------------------------------------------
+// Constants (ported from the TS services)
+// ---------------------------------------------------------------------------
+
+/// Sample rate sent to the STT backend.
+pub const TARGET_SAMPLE_RATE: u32 = 16_000;
+/// Length of one analysis window; the TS meter polled every 50 ms (`LEVEL_POLL_MS`).
+pub const WINDOW_MS: u64 = 50;
+/// TS `transcribeMs`.
+pub const TRANSCRIBE_TIMEOUT: Duration = Duration::from_millis(20_000);
+/// TS `explainMs`.
+pub const EXPLAIN_TIMEOUT: Duration = Duration::from_millis(20_000);
+/// Status check timeout.
+pub const STATUS_TIMEOUT: Duration = Duration::from_millis(5_000);
+/// TS `speakMs` was 15 s to first byte; here it bounds the whole download, so it is wider.
+pub const SPEAK_TIMEOUT: Duration = Duration::from_millis(30_000);
+
+const MIC_HINT: &str = "On macOS allow microphone access for DICE (or your terminal) in \
+System Settings > Privacy & Security > Microphone.";
+
+// ---------------------------------------------------------------------------
+// Events + subscription
+// ---------------------------------------------------------------------------
+
+/// Smoothed 0..1 audio level for the orb animation.
+#[derive(Debug, Clone, Copy, PartialEq, Default)]
+pub struct LevelSample {
+    /// Overall level, 0..1.
+    pub level: f32,
+    /// Low / mid / high band levels, each 0..1.
+    pub bands: [f32; 3],
+}
+
+/// Event emitted by the [`Recorder`] and the [`Speaker`].
+#[derive(Debug, Clone, PartialEq)]
+pub enum VoiceEvent {
+    /// Microphone or playback level (about every 50 ms).
+    Level(LevelSample),
+    /// Recorder stopped itself (speech end, no speech or max duration). Call [`Recorder::stop`].
+    AutoStopped,
+    /// Readable error text.
+    Error(String),
+    /// Playback began.
+    SpeakingStarted,
+    /// Playback ended (completed, stopped, or failed after an `Error`).
+    SpeakingFinished,
+}
+
+struct Channel {
+    tx: mpsc::UnboundedSender<VoiceEvent>,
+    rx: Mutex<Option<mpsc::UnboundedReceiver<VoiceEvent>>>,
+}
+
+static CHANNEL: LazyLock<Channel> = LazyLock::new(|| {
+    let (tx, rx) = mpsc::unbounded();
+    Channel { tx, rx: Mutex::new(Some(rx)) }
+});
+
+fn emit(event: VoiceEvent) {
+    let _ = CHANNEL.tx.unbounded_send(event);
+}
+
+/// Stream of all [`VoiceEvent`]s. Only the first active subscription receives events.
+pub fn subscription() -> Subscription<VoiceEvent> {
+    Subscription::run(|| {
+        let rx = CHANNEL.rx.lock().ok().and_then(|mut g| g.take());
+        futures::stream::iter(rx).flatten()
+    })
+}
+
+/// Run `f`, turning a panic into an `Err` with a readable message.
+fn guarded<T>(what: &str, f: impl FnOnce() -> Result<T, String>) -> Result<T, String> {
+    match catch_unwind(AssertUnwindSafe(f)) {
+        Ok(r) => r,
+        Err(_) => Err(format!("{what} failed unexpectedly (audio driver error).")),
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Command parsing
+// ---------------------------------------------------------------------------
+
+/// A parsed spoken command. Mirrors the TS `ParsedVoiceCommand`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum VoiceCommand {
+    /// "research <topic>".
+    Research(String),
+    /// "save highlight".
+    SaveHighlight,
+    /// "next" / "next source".
+    NextSource,
+    /// "skip" / "skip this source".
+    SkipSource,
+    /// "stop research".
+    StopResearch,
+    /// Bare "stop": silences speech if playing, otherwise stops research.
+    Stop,
+    /// "stop talking", "quiet", "never mind".
+    StopSpeaking,
+    /// "explain this"; carries the cleaned original prompt.
+    Explain(String),
+    /// "note <text>" / "take a note <text>".
+    Note(String),
+    /// Anything else: a research query / question.
+    Query(String),
+    /// Nothing intelligible was said.
+    Empty,
+}
+
+const NOUNS: [&str; 7] = ["source", "one", "page", "result", "article", "link", "item"];
+
+fn is_filler(w: &str) -> bool {
+    let all = |s: &str, c: char| !s.is_empty() && s.chars().all(|x| x == c);
+    if matches!(w, "please" | "just") {
+        return true;
+    }
+    // u+m+, u+h+, e+r+m*, h+m+
+    let split = |a: char, b: char| {
+        let n = w.chars().take_while(|&c| c == a).count();
+        n > 0 && all(&w[n..], b)
+    };
+    if split('u', 'm') || split('u', 'h') || split('h', 'm') {
+        return true;
+    }
+    let n = w.chars().take_while(|&c| c == 'e').count();
+    if n > 0 {
+        let rest = &w[n..];
+        let r = rest.chars().take_while(|&c| c == 'r').count();
+        return r > 0 && all(&rest[r..], 'm') || r > 0 && rest[r..].is_empty();
+    }
+    false
+}
+
+const LEADING: [&[&str]; 18] = [
+    &["okay"], &["ok"], &["alright"], &["all", "right"], &["hey"], &["hi"], &["dice"],
+    &["so"], &["now"], &["well"], &["and"], &["yeah"], &["yes"], &["actually"],
+    &["can", "you"], &["could", "you"], &["would", "you"], &["will", "you"],
+];
+const LEADING_LONG: [&[&str]; 3] =
+    [&["i", "want", "you", "to"], &["i'd", "like", "you", "to"], &["go", "ahead", "and"]];
+const TRAILING: [&[&str]; 7] =
+    [&["thanks"], &["thank", "you"], &["now"], &["for", "me"], &["dice"], &["okay"], &["ok"]];
+
+fn strip_leading<'a>(w: &'a [&'a str]) -> &'a [&'a str] {
+    if w.first() == Some(&"let's") {
+        return &w[1..];
+    }
+    for p in LEADING.iter().chain(LEADING_LONG.iter()) {
+        if w.starts_with(p) {
+            return &w[p.len()..];
+        }
+    }
+    w
+}
+
+fn strip_trailing<'a>(w: &'a [&'a str]) -> &'a [&'a str] {
+    for p in TRAILING {
+        if w.ends_with(p) {
+            return &w[..w.len() - p.len()];
+        }
+    }
+    w
+}
+
+/// Lower-cased words without punctuation, fillers and politeness (matching only).
+fn normalize_words(text: &str) -> Vec<String> {
+    let lowered = text.to_lowercase().replace('\u{2019}', "'");
+    let cleaned: String = lowered
+        .chars()
+        .map(|c| if matches!(c, '.' | ',' | '!' | '?' | ';' | ':' | '"' | '\u{201c}' | '\u{201d}' | '\u{2026}' | '`' | '-') { ' ' } else { c })
+        .collect();
+    let words: Vec<&str> = cleaned.split_whitespace().filter(|w| !is_filler(w)).collect();
+    let mut cur: &[&str] = &words;
+    loop {
+        let next = strip_trailing(strip_leading(cur));
+        if next.len() == cur.len() {
+            break;
+        }
+        cur = next;
+    }
+    cur.iter().map(|s| (*s).to_string()).collect()
+}
+
+fn is_save_highlight(w: &[&str]) -> bool {
+    match w {
+        ["highlight"] => true,
+        ["save" | "highlight", "this" | "that" | "it"] => true,
+        ["save" | "keep" | "bookmark" | "capture" | "add", mid @ .., "highlight"] => {
+            mid.iter().all(|m| matches!(*m, "this" | "that" | "the" | "a" | "as"))
+        }
+        _ => false,
+    }
+}
+
+fn is_next(w: &[&str]) -> bool {
+    if w == ["move", "on"] {
+        return true;
+    }
+    let mut i = 0;
+    match w.first() {
+        Some(&("go" | "move" | "skip" | "switch" | "jump")) => {
+            i = 1;
+            if w.get(i) == Some(&"on") {
+                i += 1;
+            }
+            if w.get(i) == Some(&"to") {
+                i += 1;
+            }
+        }
+        Some(&("open" | "show" | "load")) => {
+            i = 1;
+            if w.get(i) == Some(&"me") {
+                i += 1;
+            }
+        }
+        _ => {}
+    }
+    if w.get(i) == Some(&"the") {
+        i += 1;
+    }
+    if w.get(i) != Some(&"next") {
+        return false;
+    }
+    i += 1;
+    if i < w.len() && NOUNS[..6].contains(&w[i]) {
+        i += 1;
+    }
+    i == w.len()
+}
+
+fn is_skip(w: &[&str]) -> bool {
+    match w {
+        ["skip"] | ["skip", "it" | "this" | "that"] => true,
+        ["skip", mid @ .., noun] => {
+            NOUNS[..6].contains(noun)
+                && mid.iter().all(|m| matches!(*m, "this" | "that" | "the" | "current"))
+        }
+        _ => false,
+    }
+}
+
+fn is_stop_research(w: &[&str]) -> bool {
+    match w {
+        ["stop" | "cancel" | "end" | "abort", mid @ .., "research" | "researching" | "search" | "searching" | "session"] => {
+            mid.iter().all(|m| matches!(*m, "the" | "this" | "that" | "my" | "current"))
+        }
+        _ => false,
+    }
+}
+
+fn is_stop_speaking(w: &[&str]) -> bool {
+    matches!(
+        w,
+        ["stop", "talking" | "speaking" | "reading"]
+            | ["quiet"]
+            | ["be", "quiet"]
+            | ["never", "mind"]
+            | ["nevermind"]
+            | ["cancel"]
+    )
+}
+
+fn is_explain(w: &[&str]) -> bool {
+    if matches!(w, ["what", "does", "this" | "that", "mean"]) {
+        return true;
+    }
+    if w == ["what", "is", "this", "about"] || w == ["what's", "this", "about"] {
+        return true;
+    }
+    if w.first() != Some(&"explain") {
+        return false;
+    }
+    let mut i = 1;
+    if matches!(w.get(i), Some(&("this" | "that" | "it"))) {
+        i += 1;
+    }
+    let mut j = i;
+    while j < w.len() && matches!(w[j], "the" | "this" | "that" | "current" | "active" | "latest" | "last" | "saved") {
+        j += 1;
+    }
+    const EXPLAIN_NOUNS: [&str; 11] = [
+        "source", "page", "article", "paragraph", "highlight", "passage", "section", "part",
+        "quote", "text", "selection",
+    ];
+    if j < w.len() && (EXPLAIN_NOUNS.contains(&w[j]) || w[j] == "one") {
+        i = j + 1;
+    }
+    if w[i..].starts_with(&["to", "me"]) {
+        i += 2;
+    }
+    matches!(
+        &w[i..],
+        [] | ["again" | "briefly" | "simply" | "more"] | ["in", "simple", "terms"] | ["in", "plain", "english"]
+    )
+}
+
+/// Remove "(background noise)" / "[music]" annotations and collapse whitespace.
+fn strip_audio_tags(text: &str) -> String {
+    let chars: Vec<char> = text.chars().collect();
+    let mut out = String::with_capacity(text.len());
+    let mut i = 0;
+    while i < chars.len() {
+        let c = chars[i];
+        if (c == '(' || c == '[') && (i == 0 || chars[i - 1].is_whitespace()) {
+            let close = if c == '(' { ')' } else { ']' };
+            if let Some(off) = chars[i + 1..].iter().position(|&x| x == close) {
+                let inner = &chars[i + 1..i + 1 + off];
+                let valid = inner.first().is_some_and(|f| f.is_ascii_alphabetic())
+                    && inner.iter().all(|x| x.is_ascii_alphabetic() || matches!(x, '\'' | ' ' | '-'));
+                let end = i + off + 2;
+                let after_ok = end >= chars.len() || chars[end].is_whitespace() || matches!(chars[end], '.' | ',' | '!' | '?');
+                if valid && after_ok {
+                    i = end;
+                    continue;
+                }
+            }
+        }
+        out.push(c);
+        i += 1;
+    }
+    out.split_whitespace().collect::<Vec<_>>().join(" ")
+}
+
+fn is_polite_word(w: &str) -> bool {
+    let w = w.to_lowercase();
+    matches!(w.as_str(), "okay" | "ok" | "hey" | "so" | "dice" | "please") || {
+        let rep = |s: &str, c: char| !s.is_empty() && s.chars().all(|x| x == c);
+        let n = w.chars().take_while(|&c| c == 'u').count();
+        n > 0 && (rep(&w[n..], 'm') || rep(&w[n..], 'h'))
+    }
+}
+
+/// Strip leading polite words ("um, okay, can you ...") from the original text.
+fn strip_polite(text: &str) -> &str {
+    let sep = |c: char| c.is_whitespace() || c == ',';
+    let mut rest = text;
+    loop {
+        let end = rest.find(sep).unwrap_or(rest.len());
+        let w1 = &rest[..end];
+        let after1 = rest[end..].trim_start_matches(sep);
+        if end == rest.len() {
+            return rest;
+        }
+        if is_polite_word(w1) {
+            rest = after1;
+            continue;
+        }
+        if matches!(w1.to_lowercase().as_str(), "can" | "could" | "would") {
+            let e2 = after1.find(sep).unwrap_or(after1.len());
+            if e2 < after1.len() && after1[..e2].eq_ignore_ascii_case("you") {
+                rest = after1[e2..].trim_start_matches(sep);
+                continue;
+            }
+        }
+        return rest;
+    }
+}
+
+fn strip_prefix_ci<'a>(text: &'a str, prefix: &str) -> Option<&'a str> {
+    let n = prefix.len();
+    (text.len() >= n && text.is_char_boundary(n) && text[..n].eq_ignore_ascii_case(prefix)).then(|| &text[n..])
+}
+
+fn strip_edge_punctuation(text: &str) -> String {
+    let t = text
+        .trim()
+        .trim_matches(|c: char| c.is_whitespace() || matches!(c, '"' | '\'' | '`'));
+    t.trim_end_matches(['.', '!', '?']).trim().to_string()
+}
+
+fn parse_research(raw: &str) -> Option<VoiceCommand> {
+    let unprefixed = strip_polite(raw);
+    let rest = strip_prefix_ci(unprefixed, "research")?;
+    if !rest.starts_with(char::is_whitespace) || rest.trim().is_empty() {
+        return None;
+    }
+    // "Research shows X, is that true?" is a question about research.
+    if unprefixed.len() == raw.len() && raw.ends_with('?') {
+        return None;
+    }
+    let mut topic = strip_edge_punctuation(rest);
+    let lower = topic.to_lowercase();
+    for tail in ["please", "thanks", "thank you"] {
+        if let Some(head) = lower.strip_suffix(tail) {
+            let trimmed = head.trim_end_matches(|c: char| c.is_whitespace() || c == ',');
+            if trimmed.len() < head.len() {
+                topic = topic[..trimmed.len()].to_string();
+                break;
+            }
+        }
+    }
+    let topic = strip_edge_punctuation(&topic);
+    let first = topic
+        .split(|c: char| !c.is_alphanumeric())
+        .next()
+        .unwrap_or("")
+        .to_lowercase();
+    if topic.is_empty()
+        || matches!(
+            first.as_str(),
+            "is" | "are" | "was" | "were" | "show" | "shows" | "say" | "says" | "suggest" | "suggests" | "has" | "have" | "does" | "do"
+        )
+    {
+        return None;
+    }
+    Some(VoiceCommand::Research(topic))
+}
+
+fn parse_note(raw: &str) -> Option<VoiceCommand> {
+    let unprefixed = strip_polite(raw);
+    for prefix in ["take a note", "make a note", "add a note", "note"] {
+        if let Some(rest) = strip_prefix_ci(unprefixed, prefix) {
+            if rest.starts_with(|c: char| c.is_whitespace() || c == ':' || c == ',') {
+                let body = rest.trim_start_matches(|c: char| c.is_whitespace() || c == ':' || c == ',');
+                let body = body
+                    .strip_prefix("that ")
+                    .filter(|_| prefix != "note")
+                    .unwrap_or(body);
+                let body = strip_edge_punctuation(body);
+                if !body.is_empty() {
+                    return Some(VoiceCommand::Note(body));
+                }
+            }
+        }
+    }
+    None
+}
+
+/// Deterministic voice command router. Known commands map to actions; unknown speech
+/// becomes a [`VoiceCommand::Query`]. Pure.
+///
+/// ```
+/// use dice::voice::{parse_command, VoiceCommand};
+/// assert_eq!(parse_command("Next source."), VoiceCommand::NextSource);
+/// assert_eq!(parse_command("note buy milk"), VoiceCommand::Note("buy milk".into()));
+/// ```
+pub fn parse_command(transcript: &str) -> VoiceCommand {
+    let raw = strip_audio_tags(transcript);
+    let owned = normalize_words(&raw);
+    let w: Vec<&str> = owned.iter().map(String::as_str).collect();
+    if w.is_empty() {
+        return VoiceCommand::Empty;
+    }
+    if is_save_highlight(&w) {
+        return VoiceCommand::SaveHighlight;
+    }
+    if is_next(&w) {
+        return VoiceCommand::NextSource;
+    }
+    if is_skip(&w) {
+        return VoiceCommand::SkipSource;
+    }
+    if is_stop_research(&w) {
+        return VoiceCommand::StopResearch;
+    }
+    if matches!(w.as_slice(), ["stop"] | ["stop", "it" | "that" | "this"]) {
+        return VoiceCommand::Stop;
+    }
+    if is_stop_speaking(&w) {
+        return VoiceCommand::StopSpeaking;
+    }
+    if is_explain(&w) {
+        return VoiceCommand::Explain(strip_edge_punctuation(&raw));
+    }
+    if let Some(n) = parse_note(&raw) {
+        return n;
+    }
+    parse_research(&raw).unwrap_or_else(|| VoiceCommand::Query(strip_edge_punctuation(&raw)))
+}
+
+// ---------------------------------------------------------------------------
+// DSP: resampling, bands, smoothing, silence detection
+// ---------------------------------------------------------------------------
+
+/// Linear-interpolation resampler for mono audio.
+pub fn resample_linear(input: &[f32], from: u32, to: u32) -> Vec<f32> {
+    if input.is_empty() || from == 0 || to == 0 {
+        return Vec::new();
+    }
+    if from == to {
+        return input.to_vec();
+    }
+    let out_len = (input.len() as u64 * u64::from(to) / u64::from(from)) as usize;
+    let step = f64::from(from) / f64::from(to);
+    (0..out_len)
+        .map(|i| {
+            let pos = i as f64 * step;
+            let idx = pos as usize;
+            let frac = (pos - idx as f64) as f32;
+            let a = input[idx.min(input.len() - 1)];
+            let b = input[(idx + 1).min(input.len() - 1)];
+            a + (b - a) * frac
+        })
+        .collect()
+}
+
+/// Convert float samples to clamped 16-bit PCM.
+pub fn to_i16(samples: &[f32]) -> Vec<i16> {
+    samples.iter().map(|s| (s.clamp(-1.0, 1.0) * f32::from(i16::MAX)).round() as i16).collect()
+}
+
+fn rms(x: &[f32]) -> f32 {
+    if x.is_empty() {
+        0.0
+    } else {
+        (x.iter().map(|s| s * s).sum::<f32>() / x.len() as f32).sqrt()
+    }
+}
+
+/// Splits audio into low / mid / high energy with one-pole filters (about 300 Hz / 2 kHz).
+struct BandAnalyzer {
+    a_low: f32,
+    a_mid: f32,
+    lp_low: f32,
+    lp_mid: f32,
+}
+
+impl BandAnalyzer {
+    fn new(rate: u32) -> Self {
+        let alpha = |fc: f32| 1.0 - (-2.0 * std::f32::consts::PI * fc / rate.max(1) as f32).exp();
+        Self { a_low: alpha(300.0), a_mid: alpha(2000.0), lp_low: 0.0, lp_mid: 0.0 }
+    }
+
+    /// Returns `(overall rms, [low, mid, high] rms)` for one window.
+    fn process(&mut self, window: &[f32]) -> (f32, [f32; 3]) {
+        let (mut lo, mut mi, mut hi) = (0.0f32, 0.0f32, 0.0f32);
+        for &x in window {
+            self.lp_low += self.a_low * (x - self.lp_low);
+            self.lp_mid += self.a_mid * (x - self.lp_mid);
+            let (l, m, h) = (self.lp_low, self.lp_mid - self.lp_low, x - self.lp_mid);
+            lo += l * l;
+            mi += m * m;
+            hi += h * h;
+        }
+        let n = window.len().max(1) as f32;
+        (rms(window), [(lo / n).sqrt(), (mi / n).sqrt(), (hi / n).sqrt()])
+    }
+}
+
+/// Asymmetric (fast attack, slow release) smoother turning raw RMS into [`LevelSample`]s.
+#[derive(Debug, Clone)]
+pub struct LevelSmoother {
+    gain: f32,
+    cur: LevelSample,
+}
+
+impl LevelSmoother {
+    const ATTACK: f32 = 0.6;
+    const RELEASE: f32 = 0.15;
+
+    /// `gain` scales raw RMS (typically 0.02..0.3) into the 0..1 display range.
+    pub fn new(gain: f32) -> Self {
+        Self { gain, cur: LevelSample::default() }
+    }
+
+    /// Feed raw RMS values for one window; returns the smoothed sample, clamped to 0..1.
+    pub fn update(&mut self, level: f32, bands: [f32; 3]) -> LevelSample {
+        let step = |cur: f32, raw: f32| {
+            let target = (raw * self.gain).clamp(0.0, 1.0);
+            let k = if target > cur { Self::ATTACK } else { Self::RELEASE };
+            (cur + (target - cur) * k).clamp(0.0, 1.0)
+        };
+        self.cur = LevelSample {
+            level: step(self.cur.level, level),
+            bands: [step(self.cur.bands[0], bands[0]), step(self.cur.bands[1], bands[1]), step(self.cur.bands[2], bands[2])],
+        };
+        self.cur
+    }
+}
+
+/// Silence detector tuning. Defaults are the TS `DEFAULT_SILENCE_OPTIONS`.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct SilenceConfig {
+    /// Silence after speech that ends the recording.
+    pub silence_ms: u64,
+    /// No speech at all for this long ends the recording.
+    pub no_speech_ms: u64,
+    /// Hard maximum duration.
+    pub max_ms: u64,
+    /// Continuous voiced time needed to count as speech (rejects clicks).
+    pub min_speech_ms: u64,
+    /// Lower bound of the adaptive speech threshold.
+    pub min_threshold: f32,
+    /// Upper bound of the adaptive speech threshold.
+    pub max_threshold: f32,
+}
+
+impl Default for SilenceConfig {
+    fn default() -> Self {
+        Self { silence_ms: 1000, no_speech_ms: 6000, max_ms: 30_000, min_speech_ms: 150, min_threshold: 0.012, max_threshold: 0.06 }
+    }
+}
+
+/// Why the detector asked to stop.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SilenceVerdict {
+    /// Speech was heard and then silence lasted `silence_ms`.
+    SpeechEnd,
+    /// No speech within `no_speech_ms`.
+    NoSpeech,
+    /// `max_ms` reached.
+    MaxDuration,
+}
+
+/// Adaptive-threshold silence detector (port of the TS `SilenceDetector`).
+/// Time is supplied by the caller in milliseconds, so it is deterministic.
+#[derive(Debug, Clone)]
+pub struct SilenceDetector {
+    cfg: SilenceConfig,
+    started_at: u64,
+    last_at: u64,
+    meter_started_at: Option<u64>,
+    noise_floor: f32,
+    peak: f32,
+    voiced_ms: u64,
+    heard_speech: bool,
+    silent_since: Option<u64>,
+}
+
+impl SilenceDetector {
+    /// Create a detector whose clock starts at `started_at` ms.
+    pub fn new(started_at: u64, cfg: SilenceConfig) -> Self {
+        Self {
+            cfg,
+            started_at,
+            last_at: started_at,
+            meter_started_at: None,
+            noise_floor: f32::INFINITY,
+            peak: 0.0,
+            voiced_ms: 0,
+            heard_speech: false,
+            silent_since: None,
+        }
+    }
+
+    /// Feed one RMS level reading at time `now` (ms).
+    pub fn sample(&mut self, level: f32, now: u64) -> Option<SilenceVerdict> {
+        let c = self.cfg;
+        let elapsed = now.saturating_sub(self.last_at);
+        self.last_at = now;
+        if now.saturating_sub(self.started_at) >= c.max_ms {
+            return Some(SilenceVerdict::MaxDuration);
+        }
+        if !level.is_finite() {
+            return None;
+        }
+        let meter_started = match self.meter_started_at {
+            Some(t) => t,
+            None => {
+                if level <= 0.0 {
+                    return None;
+                }
+                self.meter_started_at = Some(now);
+                now
+            }
+        };
+        if level > 0.0 {
+            self.noise_floor = self.noise_floor.min(level);
+        }
+        let threshold = (self.noise_floor * 3.0).max(c.min_threshold).min(c.max_threshold);
+        let voiced = if self.heard_speech {
+            level >= (threshold * 0.7).max((self.peak * 0.1).min(c.max_threshold))
+        } else {
+            level >= threshold
+        };
+        if voiced {
+            self.silent_since = None;
+            self.peak = self.peak.max(level);
+            self.voiced_ms += elapsed;
+            if self.voiced_ms >= c.min_speech_ms {
+                self.heard_speech = true;
+            }
+            return None;
+        }
+        if !self.heard_speech {
+            self.voiced_ms = 0;
+            return (now - meter_started >= c.no_speech_ms).then_some(SilenceVerdict::NoSpeech);
+        }
+        let since = *self.silent_since.get_or_insert(now);
+        (now - since >= c.silence_ms).then_some(SilenceVerdict::SpeechEnd)
+    }
+}
+
+// ---------------------------------------------------------------------------
+// WAV
+// ---------------------------------------------------------------------------
+
+/// Encode mono 16-bit PCM as a WAV file (44-byte header).
+pub fn encode_wav(samples: &[i16], rate: u32) -> Vec<u8> {
+    let data_len = (samples.len() * 2) as u32;
+    let mut out = Vec::with_capacity(44 + samples.len() * 2);
+    out.extend_from_slice(b"RIFF");
+    out.extend_from_slice(&(36 + data_len).to_le_bytes());
+    out.extend_from_slice(b"WAVEfmt ");
+    out.extend_from_slice(&16u32.to_le_bytes());
+    out.extend_from_slice(&1u16.to_le_bytes()); // PCM
+    out.extend_from_slice(&1u16.to_le_bytes()); // mono
+    out.extend_from_slice(&rate.to_le_bytes());
+    out.extend_from_slice(&(rate * 2).to_le_bytes()); // byte rate
+    out.extend_from_slice(&2u16.to_le_bytes()); // block align
+    out.extend_from_slice(&16u16.to_le_bytes()); // bits
+    out.extend_from_slice(b"data");
+    out.extend_from_slice(&data_len.to_le_bytes());
+    for s in samples {
+        out.extend_from_slice(&s.to_le_bytes());
+    }
+    out
+}
+
+// ---------------------------------------------------------------------------
+// Recorder
+// ---------------------------------------------------------------------------
+
+#[derive(Default)]
+struct Captured {
+    samples: Vec<f32>,
+    rate: u32,
+}
+
+/// Captures the default microphone on a background thread.
+///
+/// Emits [`VoiceEvent::Level`] about every 50 ms and [`VoiceEvent::AutoStopped`] on
+/// silence after speech, no speech, or the 30 s cap. Dropping it stops capture.
+pub struct Recorder {
+    stop: Arc<AtomicBool>,
+    captured: Arc<Mutex<Captured>>,
+}
+
+impl Recorder {
+    /// Start capturing with the default [`SilenceConfig`].
+    pub fn start() -> Result<Self, String> {
+        Self::start_with(SilenceConfig::default())
+    }
+
+    /// Start capturing with a custom silence configuration.
+    ///
+    /// Returns a readable error if no microphone can be opened (missing device or
+    /// macOS permission).
+    pub fn start_with(cfg: SilenceConfig) -> Result<Self, String> {
+        let stop = Arc::new(AtomicBool::new(false));
+        let captured = Arc::new(Mutex::new(Captured::default()));
+        let (ready_tx, ready_rx) = std::sync::mpsc::channel::<Result<(), String>>();
+        let (t_stop, t_cap) = (stop.clone(), captured.clone());
+        std::thread::Builder::new()
+            .name("dice-mic".into())
+            .spawn(move || {
+                let r = catch_unwind(AssertUnwindSafe(|| capture_loop(cfg, &t_stop, &t_cap, &ready_tx)));
+                if r.is_err() {
+                    let _ = ready_tx.send(Err("Microphone capture crashed (audio driver error).".into()));
+                    emit(VoiceEvent::Error("Microphone capture crashed (audio driver error).".into()));
+                }
+            })
+            .map_err(|e| format!("Could not start microphone thread: {e}"))?;
+        match ready_rx.recv_timeout(Duration::from_secs(5)) {
+            Ok(Ok(())) => Ok(Self { stop, captured }),
+            Ok(Err(e)) => Err(e),
+            Err(_) => {
+                stop.store(true, Ordering::Relaxed);
+                Err(format!("Microphone did not respond. {MIC_HINT}"))
+            }
+        }
+    }
+
+    /// Stop capturing and return mono 16-bit samples at 16 kHz plus the sample rate.
+    /// Safe to call after [`VoiceEvent::AutoStopped`]; subsequent calls return empty audio.
+    pub fn stop(&self) -> (Vec<i16>, u32) {
+        self.stop.store(true, Ordering::Relaxed);
+        let cap = self.captured.lock().map(|mut g| std::mem::take(&mut *g)).unwrap_or_default();
+        let mono = resample_linear(&cap.samples, cap.rate, TARGET_SAMPLE_RATE);
+        (to_i16(&mono), TARGET_SAMPLE_RATE)
+    }
+}
+
+impl Drop for Recorder {
+    fn drop(&mut self) {
+        self.stop.store(true, Ordering::Relaxed);
+    }
+}
+
+fn open_mic() -> Result<rodio::microphone::Microphone, String> {
+    use rodio::microphone::MicrophoneBuilder;
+    MicrophoneBuilder::new()
+        .default_device()
+        .map_err(|e| format!("No microphone available: {e}. {MIC_HINT}"))?
+        .default_config()
+        .map_err(|e| format!("Microphone configuration failed: {e}. {MIC_HINT}"))?
+        .open_stream()
+        .map_err(|e| format!("Could not open microphone: {e}. {MIC_HINT}"))
+}
+
+fn capture_loop(
+    cfg: SilenceConfig,
+    stop: &AtomicBool,
+    captured: &Mutex<Captured>,
+    ready: &std::sync::mpsc::Sender<Result<(), String>>,
+) {
+    let mut mic = match open_mic() {
+        Ok(m) => m,
+        Err(e) => {
+            let _ = ready.send(Err(e));
+            return;
+        }
+    };
+    let (channels, rate) = {
+        let c = mic.config();
+        (usize::from(c.channel_count.get()), c.sample_rate.get())
+    };
+    if let Ok(mut g) = captured.lock() {
+        g.rate = rate;
+    }
+    let _ = ready.send(Ok(()));
+
+    let window = ((u64::from(rate) * WINDOW_MS / 1000) as usize).max(1);
+    let mut analyzer = BandAnalyzer::new(rate);
+    let mut smoother = LevelSmoother::new(6.0);
+    let mut detector = SilenceDetector::new(0, cfg);
+    let mut buf: Vec<f32> = Vec::with_capacity(window);
+    let (mut frame_sum, mut frame_n) = (0.0f32, 0usize);
+    let (mut total_frames, mut peak_abs, mut warned) = (0u64, 0.0f32, false);
+    let mut auto_stopped = false;
+
+    for s in mic.by_ref() {
+        if stop.load(Ordering::Relaxed) {
+            break;
+        }
+        frame_sum += s;
+        frame_n += 1;
+        if frame_n < channels {
+            continue;
+        }
+        let mono = frame_sum / channels as f32;
+        (frame_sum, frame_n) = (0.0, 0);
+        peak_abs = peak_abs.max(mono.abs());
+        buf.push(mono);
+        if buf.len() < window {
+            continue;
+        }
+        total_frames += buf.len() as u64;
+        let now_ms = total_frames * 1000 / u64::from(rate);
+        let (level, bands) = analyzer.process(&buf);
+        emit(VoiceEvent::Level(smoother.update(level, bands)));
+        if let Ok(mut g) = captured.lock() {
+            g.samples.extend_from_slice(&buf);
+        }
+        buf.clear();
+
+        // macOS delivers pure silence when permission is denied.
+        if !warned && now_ms >= 2000 && peak_abs == 0.0 {
+            warned = true;
+            emit(VoiceEvent::Error(format!("Microphone is returning silence. {MIC_HINT}")));
+        }
+        if detector.sample(level, now_ms).is_some() {
+            auto_stopped = true;
+            break;
+        }
+    }
+    if !buf.is_empty() {
+        if let Ok(mut g) = captured.lock() {
+            g.samples.extend_from_slice(&buf);
+        }
+    }
+    if auto_stopped {
+        stop.store(true, Ordering::Relaxed);
+        emit(VoiceEvent::AutoStopped);
+    } else if !stop.load(Ordering::Relaxed) {
+        stop.store(true, Ordering::Relaxed);
+        emit(VoiceEvent::Error("Microphone stream ended unexpectedly.".into()));
+    }
+}
+
+// ---------------------------------------------------------------------------
+// HTTP: status, transcribe, explain
+// ---------------------------------------------------------------------------
+
+/// Backend voice configuration (`GET /api/voice/status`).
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct VoiceStatus {
+    /// Both STT and TTS are configured.
+    pub configured: bool,
+    /// Speech-to-text is configured.
+    pub stt_configured: bool,
+    /// Text-to-speech is configured.
+    pub tts_configured: bool,
+    /// STT model name, if reported.
+    pub stt_model: Option<String>,
+    /// TTS model name, if reported.
+    pub tts_model: Option<String>,
+}
+
+/// Reply of `POST /api/voice/explain`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ExplainReply {
+    /// Text to show and speak.
+    pub text: String,
+    /// Whether a language model produced it.
+    pub available: bool,
+}
+
+/// Optional context for [`explain`].
+#[derive(Debug, Clone, Default)]
+pub struct ExplainContext {
+    /// Correlation id.
+    pub request_id: Option<String>,
+    /// Title of the active source.
+    pub active_source_title: Option<String>,
+    /// URL of the active source.
+    pub active_source_url: Option<String>,
+    /// Latest saved highlight.
+    pub latest_highlight: Option<String>,
+}
+
+fn agent(timeout: Duration) -> ureq::Agent {
+    ureq::Agent::config_builder()
+        .timeout_global(Some(timeout))
+        .http_status_as_error(false)
+        .build()
+        .into()
+}
+
+fn url(base: &str, path: &str) -> String {
+    format!("{}{path}", base.trim_end_matches('/'))
+}
+
+fn bearer(token: Option<&str>) -> Option<String> {
+    token.filter(|t| !t.is_empty()).map(|t| format!("Bearer {t}"))
+}
+
+fn http_err(e: &ureq::Error, what: &str) -> String {
+    let s = e.to_string();
+    if s.to_lowercase().contains("timeout") || s.to_lowercase().contains("timed out") {
+        format!("{what} timed out.")
+    } else {
+        format!("{what} failed: backend unreachable ({s}).")
+    }
+}
+
+/// Readable message from an error response body (`{"code","message"}` or `{"detail"}`).
+fn error_message(status: u16, body: &str) -> String {
+    let v: serde_json::Value = serde_json::from_str(body).unwrap_or_default();
+    let msg = v.get("message").or_else(|| v.get("detail")).and_then(|m| m.as_str());
+    match (v.get("code").and_then(|c| c.as_str()), msg) {
+        (Some(c), Some(m)) => format!("{m} ({c}, HTTP {status})"),
+        (None, Some(m)) => format!("{m} (HTTP {status})"),
+        _ => format!("HTTP {status}"),
+    }
+}
+
+fn read_ok_body(mut resp: ureq::http::Response<ureq::Body>, what: &str) -> Result<String, String> {
+    let status = resp.status().as_u16();
+    let body = resp.body_mut().read_to_string().map_err(|e| format!("{what}: could not read response ({e})."))?;
+    if (200..300).contains(&status) {
+        Ok(body)
+    } else {
+        Err(format!("{what}: {}", error_message(status, &body)))
+    }
+}
+
+/// `GET /api/voice/status`. Blocking.
+pub fn voice_status(base: &str, token: Option<&str>) -> Result<VoiceStatus, String> {
+    let mut req = agent(STATUS_TIMEOUT).get(&url(base, "/api/voice/status"));
+    if let Some(b) = bearer(token) {
+        req = req.header("Authorization", &b);
+    }
+    let body = read_ok_body(req.call().map_err(|e| http_err(&e, "Voice status"))?, "Voice status")?;
+    let v: serde_json::Value = serde_json::from_str(&body).map_err(|e| format!("Voice status: bad JSON ({e})."))?;
+    let flag = |k: &str| v.get(k).and_then(serde_json::Value::as_bool).unwrap_or(false);
+    let text = |k: &str| v.get(k).and_then(|x| x.as_str()).map(str::to_string);
+    Ok(VoiceStatus {
+        configured: flag("configured"),
+        stt_configured: flag("sttConfigured"),
+        tts_configured: flag("ttsConfigured"),
+        stt_model: text("sttModel"),
+        tts_model: text("ttsModel"),
+    })
+}
+
+/// `POST /api/voice/transcribe` with a WAV body. Blocking; returns the trimmed transcript.
+pub fn transcribe(base: &str, token: Option<&str>, wav: Vec<u8>) -> Result<String, String> {
+    let mut req = agent(TRANSCRIBE_TIMEOUT)
+        .post(&url(base, "/api/voice/transcribe"))
+        .header("Content-Type", "audio/wav");
+    if let Some(b) = bearer(token) {
+        req = req.header("Authorization", &b);
+    }
+    let resp = req.send(&wav[..]).map_err(|e| http_err(&e, "Transcription"))?;
+    let body = read_ok_body(resp, "Transcription")?;
+    let v: serde_json::Value = serde_json::from_str(&body).map_err(|e| format!("Transcription: bad JSON ({e})."))?;
+    Ok(v.get("text").and_then(|t| t.as_str()).unwrap_or("").trim().to_string())
+}
+
+/// `POST /api/voice/explain`. Blocking.
+pub fn explain(base: &str, token: Option<&str>, prompt: &str, ctx: &ExplainContext) -> Result<ExplainReply, String> {
+    let payload = serde_json::json!({
+        "prompt": prompt,
+        "requestId": ctx.request_id,
+        "activeSourceTitle": ctx.active_source_title,
+        "activeSourceUrl": ctx.active_source_url,
+        "latestHighlight": ctx.latest_highlight,
+    });
+    let mut req = agent(EXPLAIN_TIMEOUT).post(&url(base, "/api/voice/explain"));
+    if let Some(b) = bearer(token) {
+        req = req.header("Authorization", &b);
+    }
+    let resp = req.send_json(&payload).map_err(|e| http_err(&e, "Explain"))?;
+    let body = read_ok_body(resp, "Explain")?;
+    let v: serde_json::Value = serde_json::from_str(&body).map_err(|e| format!("Explain: bad JSON ({e})."))?;
+    Ok(ExplainReply {
+        text: v.get("text").and_then(|t| t.as_str()).unwrap_or("").to_string(),
+        available: v.get("available").and_then(serde_json::Value::as_bool).unwrap_or(true),
+    })
+}
+
+fn fetch_speech(base: &str, token: Option<&str>, text: &str) -> Result<Vec<u8>, String> {
+    let mut req = agent(SPEAK_TIMEOUT).post(&url(base, "/api/voice/speak"));
+    if let Some(b) = bearer(token) {
+        req = req.header("Authorization", &b);
+    }
+    let mut resp = req
+        .send_json(serde_json::json!({ "text": text }))
+        .map_err(|e| http_err(&e, "Speech synthesis"))?;
+    let status = resp.status().as_u16();
+    if !(200..300).contains(&status) {
+        let body = resp.body_mut().read_to_string().unwrap_or_default();
+        return Err(format!("Speech synthesis: {}", error_message(status, &body)));
+    }
+    let mut bytes = Vec::new();
+    resp.body_mut()
+        .as_reader()
+        .read_to_end(&mut bytes)
+        .map_err(|e| format!("Speech synthesis: download failed ({e})."))?;
+    if bytes.is_empty() {
+        return Err("Speech synthesis returned no audio.".into());
+    }
+    Ok(bytes)
+}
+
+// ---------------------------------------------------------------------------
+// Speaker
+// ---------------------------------------------------------------------------
+
+/// Plays TTS audio from the backend. Emits [`VoiceEvent::SpeakingStarted`],
+/// [`VoiceEvent::Level`] (envelope of the decoded audio) and [`VoiceEvent::SpeakingFinished`].
+#[derive(Clone, Default)]
+pub struct Speaker {
+    state: Arc<SpeakerState>,
+}
+
+#[derive(Default)]
+struct SpeakerState {
+    /// Bumped by every `speak` and `stop`; a playback thread whose id is stale must quit.
+    generation: AtomicU64,
+    speaking: AtomicBool,
+}
+
+/// Decode MP3 bytes into `(interleaved samples, channels, rate)`.
+fn decode_audio(bytes: Vec<u8>) -> Result<(Vec<f32>, u16, u32), String> {
+    let dec = rodio::Decoder::new(Cursor::new(bytes)).map_err(|e| format!("Could not decode speech audio: {e}"))?;
+    let (ch, rate) = (dec.channels().get(), dec.sample_rate().get());
+    Ok((dec.collect(), ch, rate))
+}
+
+/// Per-50 ms envelope `(rms, bands)` of interleaved audio.
+fn envelope(samples: &[f32], channels: u16, rate: u32) -> Vec<(f32, [f32; 3])> {
+    let ch = usize::from(channels.max(1));
+    let mono: Vec<f32> = samples.chunks(ch).map(|f| f.iter().sum::<f32>() / f.len() as f32).collect();
+    let win = ((u64::from(rate) * WINDOW_MS / 1000) as usize).max(1);
+    let mut an = BandAnalyzer::new(rate);
+    mono.chunks(win).map(|w| an.process(w)).collect()
+}
+
+impl Speaker {
+    /// Create an idle speaker.
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// True from `speak` until playback finishes or is stopped.
+    pub fn is_speaking(&self) -> bool {
+        self.state.speaking.load(Ordering::Relaxed)
+    }
+
+    /// Interrupt playback (also cancels a pending download). Emits `SpeakingFinished` if it was speaking.
+    pub fn stop(&self) {
+        self.state.generation.fetch_add(1, Ordering::SeqCst);
+        if self.state.speaking.swap(false, Ordering::SeqCst) {
+            emit(VoiceEvent::SpeakingFinished);
+        }
+    }
+
+    /// Fetch and play `text` on a background thread, replacing any current speech.
+    /// Never blocks; failures arrive as `Error` followed by `SpeakingFinished`.
+    pub fn speak(&self, base: &str, token: Option<&str>, text: &str) {
+        let id = self.state.generation.fetch_add(1, Ordering::SeqCst) + 1;
+        self.state.speaking.store(true, Ordering::SeqCst);
+        let (state, base, token, text) = (self.state.clone(), base.to_string(), token.map(str::to_string), text.to_string());
+        let spawned = std::thread::Builder::new().name("dice-speak".into()).spawn(move || {
+            let result = guarded("Speech playback", || play_speech(&state, id, &base, token.as_deref(), &text));
+            // Only the newest playback reports the end; a stale one was superseded by stop()/speak().
+            if state.generation.load(Ordering::SeqCst) == id {
+                state.speaking.store(false, Ordering::SeqCst);
+                if let Err(e) = result {
+                    emit(VoiceEvent::Error(e));
+                }
+                emit(VoiceEvent::SpeakingFinished);
+            }
+        });
+        if let Err(e) = spawned {
+            self.state.speaking.store(false, Ordering::SeqCst);
+            emit(VoiceEvent::Error(format!("Could not start speech thread: {e}")));
+            emit(VoiceEvent::SpeakingFinished);
+        }
+    }
+}
+
+fn play_speech(state: &SpeakerState, id: u64, base: &str, token: Option<&str>, text: &str) -> Result<(), String> {
+    let current = || state.generation.load(Ordering::SeqCst) == id;
+    let bytes = fetch_speech(base, token, text)?;
+    if !current() {
+        return Ok(());
+    }
+    let (samples, channels, rate) = decode_audio(bytes.clone())?;
+    let env = envelope(&samples, channels, rate);
+    drop(samples);
+
+    let mut sink = rodio::DeviceSinkBuilder::open_default_sink().map_err(|e| format!("No audio output available: {e}"))?;
+    sink.log_on_drop(false);
+    let player = rodio::Player::connect_new(sink.mixer());
+    let source = rodio::Decoder::new(Cursor::new(bytes)).map_err(|e| format!("Could not decode speech audio: {e}"))?;
+    player.append(source);
+    if !current() {
+        player.stop();
+        return Ok(());
+    }
+    emit(VoiceEvent::SpeakingStarted);
+
+    let mut smoother = LevelSmoother::new(4.0);
+    while current() && !player.empty() {
+        let idx = (player.get_pos().as_millis() as u64 / WINDOW_MS) as usize;
+        let (level, bands) = env.get(idx).copied().unwrap_or((0.0, [0.0; 3]));
+        emit(VoiceEvent::Level(smoother.update(level, bands)));
+        std::thread::sleep(Duration::from_millis(WINDOW_MS));
+    }
+    player.stop();
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn q(s: &str) -> VoiceCommand {
+        VoiceCommand::Query(s.into())
+    }
+
+    #[test]
+    fn simple_commands() {
+        assert_eq!(parse_command("next"), VoiceCommand::NextSource);
+        assert_eq!(parse_command("Next source."), VoiceCommand::NextSource);
+        assert_eq!(parse_command("Okay, go to the next one please"), VoiceCommand::NextSource);
+        assert_eq!(parse_command("move on"), VoiceCommand::NextSource);
+        assert_eq!(parse_command("show me the next page"), VoiceCommand::NextSource);
+        assert_eq!(parse_command("skip"), VoiceCommand::SkipSource);
+        assert_eq!(parse_command("skip this source"), VoiceCommand::SkipSource);
+        assert_eq!(parse_command("save highlight"), VoiceCommand::SaveHighlight);
+        assert_eq!(parse_command("Please save this highlight!"), VoiceCommand::SaveHighlight);
+        assert_eq!(parse_command("bookmark that"), q("bookmark that"));
+        assert_eq!(parse_command("highlight"), VoiceCommand::SaveHighlight);
+        assert_eq!(parse_command("stop"), VoiceCommand::Stop);
+        assert_eq!(parse_command("Stop it."), VoiceCommand::Stop);
+        assert_eq!(parse_command("stop the research"), VoiceCommand::StopResearch);
+        assert_eq!(parse_command("cancel session"), VoiceCommand::StopResearch);
+        assert_eq!(parse_command("stop talking"), VoiceCommand::StopSpeaking);
+        assert_eq!(parse_command("never mind"), VoiceCommand::StopSpeaking);
+        assert_eq!(parse_command("be quiet"), VoiceCommand::StopSpeaking);
+    }
+
+    #[test]
+    fn empty_and_noise() {
+        assert_eq!(parse_command(""), VoiceCommand::Empty);
+        assert_eq!(parse_command("   "), VoiceCommand::Empty);
+        assert_eq!(parse_command("(background noise)"), VoiceCommand::Empty);
+        assert_eq!(parse_command("um, uh..."), VoiceCommand::Empty);
+        assert_eq!(parse_command("[music] next"), VoiceCommand::NextSource);
+    }
+
+    #[test]
+    fn commands_must_match_whole_utterance() {
+        assert_eq!(parse_command("next generation batteries"), q("next generation batteries"));
+        assert_eq!(parse_command("skip the intro and summarise"), q("skip the intro and summarise"));
+        assert_eq!(parse_command("stop signs in europe"), q("stop signs in europe"));
+    }
+
+    #[test]
+    fn explain() {
+        assert_eq!(parse_command("explain this"), VoiceCommand::Explain("explain this".into()));
+        assert_eq!(parse_command("Explain the current source briefly."), VoiceCommand::Explain("Explain the current source briefly".into()));
+        assert_eq!(parse_command("what does this mean"), VoiceCommand::Explain("what does this mean".into()));
+        assert_eq!(parse_command("what's this about?"), VoiceCommand::Explain("what's this about".into()));
+        assert_eq!(parse_command("explain quantum computing"), q("explain quantum computing"));
+    }
+
+    #[test]
+    fn note() {
+        assert_eq!(parse_command("note buy milk"), VoiceCommand::Note("buy milk".into()));
+        assert_eq!(parse_command("Note: check the second paper."), VoiceCommand::Note("check the second paper".into()));
+        assert_eq!(parse_command("take a note that this is wrong"), VoiceCommand::Note("this is wrong".into()));
+        assert_eq!(parse_command("note"), q("note"));
+        assert_eq!(parse_command("notes on rust"), q("notes on rust"));
+    }
+
+    #[test]
+    fn research() {
+        assert_eq!(parse_command("research solid state batteries"), VoiceCommand::Research("solid state batteries".into()));
+        assert_eq!(parse_command("Um, can you research the Roman Empire, please?"), VoiceCommand::Research("the Roman Empire".into()));
+        assert_eq!(parse_command("Research shows coffee is healthy, is that true?"), q("Research shows coffee is healthy, is that true"));
+        assert_eq!(parse_command("research is hard"), q("research is hard"));
+        assert_eq!(parse_command("research"), q("research"));
+        assert_eq!(parse_command("What is the capital of France?"), q("What is the capital of France"));
+    }
+
+    #[test]
+    fn wav_header() {
+        let w = encode_wav(&[1, -1, 256], 16_000);
+        assert_eq!(w.len(), 44 + 6);
+        assert_eq!(&w[0..4], b"RIFF");
+        assert_eq!(u32::from_le_bytes(w[4..8].try_into().unwrap()), 36 + 6);
+        assert_eq!(&w[8..16], b"WAVEfmt ");
+        assert_eq!(u32::from_le_bytes(w[16..20].try_into().unwrap()), 16);
+        assert_eq!(u16::from_le_bytes(w[20..22].try_into().unwrap()), 1);
+        assert_eq!(u16::from_le_bytes(w[22..24].try_into().unwrap()), 1);
+        assert_eq!(u32::from_le_bytes(w[24..28].try_into().unwrap()), 16_000);
+        assert_eq!(u32::from_le_bytes(w[28..32].try_into().unwrap()), 32_000);
+        assert_eq!(u16::from_le_bytes(w[32..34].try_into().unwrap()), 2);
+        assert_eq!(u16::from_le_bytes(w[34..36].try_into().unwrap()), 16);
+        assert_eq!(&w[36..40], b"data");
+        assert_eq!(u32::from_le_bytes(w[40..44].try_into().unwrap()), 6);
+        assert_eq!(i16::from_le_bytes(w[46..48].try_into().unwrap()), -1);
+        assert_eq!(encode_wav(&[], 8000).len(), 44);
+    }
+
+    #[test]
+    fn resampler() {
+        assert!(resample_linear(&[], 48_000, 16_000).is_empty());
+        assert_eq!(resample_linear(&[0.5, 0.25], 16_000, 16_000), vec![0.5, 0.25]);
+        let down = resample_linear(&vec![0.5; 4800], 48_000, 16_000);
+        assert_eq!(down.len(), 1600);
+        assert!(down.iter().all(|s| (*s - 0.5).abs() < 1e-6));
+        let ramp: Vec<f32> = (0..8).map(|i| i as f32).collect();
+        assert_eq!(resample_linear(&ramp, 16_000, 8_000), vec![0.0, 2.0, 4.0, 6.0]);
+        let up = resample_linear(&[0.0, 1.0], 8_000, 16_000);
+        assert_eq!(up, vec![0.0, 0.5, 1.0, 1.0]);
+    }
+
+    #[test]
+    fn pcm_clamps() {
+        assert_eq!(to_i16(&[0.0, 2.0, -2.0, 0.5]), vec![0, 32767, -32767, 16384]);
+    }
+
+    /// Feed `level` for `ms` in 50 ms frames starting at `*t`; return first verdict with its time.
+    fn feed(d: &mut SilenceDetector, t: &mut u64, level: f32, ms: u64) -> Option<(SilenceVerdict, u64)> {
+        for _ in 0..ms / 50 {
+            *t += 50;
+            if let Some(v) = d.sample(level, *t) {
+                return Some((v, *t));
+            }
+        }
+        None
+    }
+
+    #[test]
+    fn silence_speech_end() {
+        let mut d = SilenceDetector::new(0, SilenceConfig::default());
+        let mut t = 0;
+        assert_eq!(feed(&mut d, &mut t, 0.002, 500), None);
+        assert_eq!(feed(&mut d, &mut t, 0.1, 1000), None);
+        let (v, at) = feed(&mut d, &mut t, 0.002, 3000).expect("verdict");
+        assert_eq!(v, SilenceVerdict::SpeechEnd);
+        assert_eq!(at, 2550);
+    }
+
+    #[test]
+    fn silence_no_speech() {
+        let mut d = SilenceDetector::new(0, SilenceConfig::default());
+        let mut t = 0;
+        let (v, _) = feed(&mut d, &mut t, 0.002, 10_000).expect("verdict");
+        assert_eq!(v, SilenceVerdict::NoSpeech);
+    }
+
+    #[test]
+    fn silence_rejects_click_and_zero_meter() {
+        let mut d = SilenceDetector::new(0, SilenceConfig::default());
+        let mut t = 0;
+        assert_eq!(feed(&mut d, &mut t, 0.0, 3000), None);
+        feed(&mut d, &mut t, 0.002, 100);
+        // 100 ms voiced burst is below min_speech_ms (150)
+        assert_eq!(feed(&mut d, &mut t, 0.2, 100), None);
+        let (v, _) = feed(&mut d, &mut t, 0.002, 10_000).expect("verdict");
+        assert_eq!(v, SilenceVerdict::NoSpeech);
+    }
+
+    #[test]
+    fn silence_max_duration() {
+        let mut d = SilenceDetector::new(0, SilenceConfig::default());
+        let mut t = 0;
+        let (v, at) = feed(&mut d, &mut t, 0.1, 40_000).expect("verdict");
+        assert_eq!(v, SilenceVerdict::MaxDuration);
+        assert_eq!(at, 30_000);
+    }
+
+    #[test]
+    fn silence_pause_within_speech_resets() {
+        let mut d = SilenceDetector::new(0, SilenceConfig::default());
+        let mut t = 0;
+        feed(&mut d, &mut t, 0.1, 500);
+        assert_eq!(feed(&mut d, &mut t, 0.002, 800), None);
+        assert_eq!(feed(&mut d, &mut t, 0.1, 500), None);
+        assert!(feed(&mut d, &mut t, 0.002, 2000).is_some());
+    }
+
+    #[test]
+    fn smoothing_attack_release_bounded() {
+        let mut s = LevelSmoother::new(6.0);
+        let a = s.update(0.1, [0.1, 0.0, 0.0]);
+        assert!(a.level > 0.0 && a.level <= 1.0);
+        let b = s.update(0.1, [0.1, 0.0, 0.0]);
+        assert!(b.level > a.level, "rises toward target");
+        let peak = s.update(10.0, [10.0; 3]);
+        assert!(peak.level <= 1.0 && peak.bands.iter().all(|b| (0.0..=1.0).contains(b)));
+        let r1 = s.update(0.0, [0.0; 3]);
+        let r2 = s.update(0.0, [0.0; 3]);
+        assert!(r1.level < peak.level && r2.level < r1.level && r2.level > 0.0, "slow release");
+        // release is slower than attack
+        assert!(peak.level - r1.level < 0.2 * 1.0 + 0.2);
+    }
+
+    #[test]
+    fn band_analyzer_splits_by_frequency() {
+        let rate = 16_000;
+        let tone = |f: f32| -> Vec<f32> {
+            (0..800).map(|i| (2.0 * std::f32::consts::PI * f * i as f32 / rate as f32).sin() * 0.5).collect()
+        };
+        let (_, low) = BandAnalyzer::new(rate).process(&tone(100.0));
+        let (_, high) = BandAnalyzer::new(rate).process(&tone(6000.0));
+        assert!(low[0] > low[2]);
+        assert!(high[2] > high[0]);
+    }
+
+    #[test]
+    fn error_message_parsing() {
+        assert_eq!(error_message(503, r#"{"code":"X","message":"down"}"#), "down (X, HTTP 503)");
+        assert_eq!(error_message(500, "not json"), "HTTP 500");
+    }
+
+    #[test]
+    fn audio_tags_stripped() {
+        assert_eq!(strip_audio_tags("(noise) hello [music] world"), "hello world");
+        assert_eq!(strip_audio_tags("keep (this 1)"), "keep (this 1)");
+    }
+}

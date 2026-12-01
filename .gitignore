@@ -53,6 +53,6 @@ dist-ssr/
 *.local
 
 # Rust / Cargo / Tauri
-src-tauri/target/
+desktop/target/
 src-tauri/WixTools/
 *.rs.bk
