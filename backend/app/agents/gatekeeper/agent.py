@@ -1,188 +1,158 @@
-"""Gatekeeper Agent: deterministic traceability checks + Ollama evidence audit."""
+"""Gatekeeper Agent: fast deterministic structural evidence-integrity validation."""
 
 from __future__ import annotations
 
-import asyncio
-import json
+from typing import Literal
+from urllib.parse import urlsplit
+
+from pydantic import BaseModel, Field
 
 from app.config import Settings
 from app.models.research import (
-    GatekeeperResult,
-    ResearchEngineResult,
-    SynthesisResult,
-    ValidationIssue,
+    CitationItem,
+    HighlightItem,
+    NoteItem,
+    SourceItem,
 )
 from app.providers.ollama import OllamaClient
 
-_GATEKEEPER_SYSTEM_PROMPT = """You are the DICE Gatekeeper Agent.
-Audit the synthesized answer and findings against the raw extracted research evidence.
 
-VALIDATION RESPONSIBILITIES:
-1. Verify every claim in `final_answer` and `findings` is supported by the extracted evidence.
-2. Flag unsupported conclusions, missing source attribution, or ignored contradictions.
-3. Never artificially approve weak or ungrounded evidence.
-4. Output ONLY valid JSON matching this schema:
-{
-  "status": "passed" | "flagged" | "failed",
-  "confidence": 0.0,
-  "issues": [
-    {
-      "severity": "low" | "medium" | "high",
-      "message": "string",
-      "affected_id": "string or null"
-    }
-  ],
-  "notes": "concise summary of validation outcome"
-}"""
+class SessionValidationResult(BaseModel):
+    """Deterministic structural validation result for a HITL research session."""
+
+    validation_status: Literal["passed", "failed"]
+    validation_notes: str
+    passed: bool
+    issues: list[str] = Field(default_factory=list)
+
+
+def _is_valid_http_url(url: str) -> bool:
+    parsed = urlsplit(url.strip())
+    return parsed.scheme.lower() in {"http", "https"} and bool(parsed.netloc)
+
+
+def validate_session(
+    *,
+    request_id: str,
+    query: str,
+    sources: list[SourceItem],
+    highlights: list[HighlightItem],
+    notes: list[NoteItem],
+    citations: list[CitationItem],
+) -> SessionValidationResult:
+    """Run fast local deterministic structural evidence-integrity checks (no LLM calls)."""
+    issues: list[str] = []
+
+    if not request_id or not request_id.strip():
+        issues.append("Session is missing a non-empty requestId.")
+    if not query or not query.strip():
+        issues.append("Session is missing a non-empty query.")
+    if not sources:
+        issues.append("Session has no discovered sources.")
+
+    sources_by_id = {s.id: s for s in sources}
+    discovered_urls = {s.url for s in sources}
+
+    highlights_by_id: dict[str, HighlightItem] = {}
+    for h in highlights:
+        highlights_by_id[h.id] = h
+        if not h.passage or not h.passage.strip():
+            issues.append(f"Highlight '{h.id}' has an empty passage.")
+        src = sources_by_id.get(h.sourceId)
+        if src is None:
+            issues.append(
+                f"Highlight '{h.id}' references unknown source ID '{h.sourceId}'."
+            )
+        else:
+            if h.sourceUrl != src.url:
+                issues.append(
+                    f"Highlight '{h.id}' sourceUrl '{h.sourceUrl}' does not match source '{src.id}' URL '{src.url}'."
+                )
+
+    for c in citations:
+        if not _is_valid_http_url(c.url):
+            issues.append(
+                f"Citation '{c.id}' does not have a valid HTTP/HTTPS URL: '{c.url}'."
+            )
+        elif c.url not in discovered_urls:
+            issues.append(
+                f"Citation '{c.id}' URL '{c.url}' does not match any discovered source."
+            )
+        if c.sourceId is not None:
+            src = sources_by_id.get(c.sourceId)
+            if src is None:
+                issues.append(
+                    f"Citation '{c.id}' references unknown source ID '{c.sourceId}'."
+                )
+            elif src.url != c.url:
+                issues.append(
+                    f"Citation '{c.id}' URL '{c.url}' does not match source '{src.id}' URL '{src.url}'."
+                )
+
+    for n in notes:
+        if n.sourceId not in sources_by_id:
+            issues.append(
+                f"Note '{n.id}' references unknown source ID '{n.sourceId}'."
+            )
+        if n.highlightId is not None:
+            linked_hl = highlights_by_id.get(n.highlightId)
+            if linked_hl is None:
+                issues.append(
+                    f"Note '{n.id}' references unknown highlight ID '{n.highlightId}'."
+                )
+            elif linked_hl.sourceId != n.sourceId:
+                issues.append(
+                    f"Note '{n.id}' sourceId '{n.sourceId}' does not match linked highlight '{n.highlightId}' sourceId '{linked_hl.sourceId}'."
+                )
+
+    if issues:
+        summary = "; ".join(issues)
+        return SessionValidationResult(
+            validation_status="failed",
+            validation_notes=f"Structural evidence-integrity checks failed: {summary}",
+            passed=False,
+            issues=issues,
+        )
+
+    return SessionValidationResult(
+        validation_status="passed",
+        validation_notes=(
+            f"Structural evidence-integrity checks passed: verified {len(sources)} source(s), "
+            f"{len(highlights)} verbatim highlight(s), {len(notes)} note(s), and "
+            f"{len(citations)} citation(s) with valid source attribution and HTTP/HTTPS URLs."
+        ),
+        passed=True,
+        issues=[],
+    )
 
 
 class GatekeeperAgent:
-    """Two-stage validator: deterministic traceability + Ollama semantic audit."""
+    """Deterministic structural validator for human-in-the-loop research sessions."""
 
-    def __init__(self, settings: Settings, ollama_client: OllamaClient) -> None:
+    def __init__(
+        self,
+        settings: Settings,
+        ollama_client: OllamaClient | None = None,
+    ) -> None:
         self.settings = settings
         self.ollama_client = ollama_client
 
-    async def validate(
+    def validate_session(
         self,
         *,
+        request_id: str,
         query: str,
-        engine_result: ResearchEngineResult,
-        synthesis: SynthesisResult,
-        cancel_event: asyncio.Event | None = None,
-    ) -> GatekeeperResult:
-        issues: list[ValidationIssue] = []
-
-        succeeded_ids = {
-            s.id for s in engine_result.sources_processed if s.status == "completed"
-        }
-        discovered_urls = {s.url for s in engine_result.sources_discovered} | {
-            s.url for s in engine_result.sources_processed
-        }
-
-        if not synthesis.final_answer.strip():
-            issues.append(
-                ValidationIssue(
-                    severity="high",
-                    message="Final answer is empty.",
-                    affected_id=None,
-                )
-            )
-
-        if not synthesis.findings:
-            issues.append(
-                ValidationIssue(
-                    severity="high",
-                    message="No grounded findings were produced.",
-                    affected_id=None,
-                )
-            )
-
-        for finding in synthesis.findings:
-            if not finding.source_ids:
-                issues.append(
-                    ValidationIssue(
-                        severity="high",
-                        message=f"Finding '{finding.id}' is missing source attribution.",
-                        affected_id=finding.id,
-                    )
-                )
-            else:
-                unknown_ids = [sid for sid in finding.source_ids if sid not in succeeded_ids]
-                if unknown_ids:
-                    issues.append(
-                        ValidationIssue(
-                            severity="high",
-                            message=f"Finding '{finding.id}' references unknown/failed source IDs: {unknown_ids}.",
-                            affected_id=finding.id,
-                        )
-                    )
-
-        for citation in synthesis.citations:
-            if citation.url not in discovered_urls:
-                issues.append(
-                    ValidationIssue(
-                        severity="high",
-                        message=f"Citation '{citation.id}' URL '{citation.url}' was not discovered by the research engine.",
-                        affected_id=citation.id,
-                    )
-                )
-
-        if not synthesis.citations:
-            issues.append(
-                ValidationIssue(
-                    severity="medium",
-                    message="No citations included in synthesis output.",
-                    affected_id=None,
-                )
-            )
-
-        # Fail fast on critical deterministic violations without calling Ollama
-        if any(issue.severity == "high" for issue in issues):
-            summary = "; ".join(issue.message for issue in issues if issue.severity == "high")
-            return GatekeeperResult(
-                status="failed",
-                confidence=0.0,
-                issues=issues,
-                notes=f"Validation failed: {summary}",
-            )
-
-        if engine_result.completion_status == "partial":
-            issues.append(
-                ValidationIssue(
-                    severity="medium",
-                    message="Research completed with partial sources; some sources failed or were skipped.",
-                    affected_id=None,
-                )
-            )
-
-        audit_payload = {
-            "query": query,
-            "synthesis": synthesis.model_dump(by_alias=True),
-            "sources_processed": [
-                {
-                    "id": s.id,
-                    "url": s.url,
-                    "status": s.status,
-                    "snippet": s.snippet,
-                    "extracted_text": s.extracted_text[:3000],
-                }
-                for s in engine_result.sources_processed
-                if s.status == "completed"
-            ],
-            "evidence_references": [e.model_dump() for e in engine_result.evidence_references],
-        }
-
-        raw = await self.ollama_client.chat_json(
-            system_prompt=_GATEKEEPER_SYSTEM_PROMPT,
-            user_prompt=json.dumps(audit_payload, ensure_ascii=False),
-            model=self.settings.effective_gatekeeper_model,
-            cancel_event=cancel_event,
-        )
-
-        llm_result = GatekeeperResult.model_validate(raw)
-        combined_issues = [*issues, *llm_result.issues]
-
-        if any(i.severity == "high" for i in combined_issues) or llm_result.status == "failed":
-            final_status = "failed"
-        elif (
-            any(i.severity == "medium" for i in combined_issues)
-            or llm_result.status == "flagged"
-            or llm_result.confidence < 0.6
-        ):
-            final_status = "flagged"
-        else:
-            final_status = "passed"
-
-        notes = llm_result.notes.strip() or f"Gatekeeper validation {final_status}."
-        if final_status == "flagged" and issues:
-            det_notes = "; ".join(i.message for i in issues)
-            if det_notes not in notes:
-                notes = f"{notes} ({det_notes})"
-
-        return GatekeeperResult(
-            status=final_status,
-            confidence=llm_result.confidence,
-            issues=combined_issues,
+        sources: list[SourceItem],
+        highlights: list[HighlightItem],
+        notes: list[NoteItem],
+        citations: list[CitationItem],
+    ) -> SessionValidationResult:
+        """Validate structural evidence integrity without any Ollama/LLM calls."""
+        return validate_session(
+            request_id=request_id,
+            query=query,
+            sources=sources,
+            highlights=highlights,
             notes=notes,
+            citations=citations,
         )

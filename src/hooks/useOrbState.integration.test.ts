@@ -408,16 +408,34 @@ describe('useOrbState Orb + Sidebar integration', () => {
       type: 'research.completed',
       payload: {
         requestId,
-        finalAnswer: 'Orb owns the WebSocket and broadcasts state to Sidebar.',
-        findings: [
+        query: 'How does DICE coordinate windows?',
+        sources: [
           {
-            id: 'f1',
-            title: 'Single WebSocket',
-            summary: 'Only Orb connects to the backend.',
-            sourceIds: [],
+            id: 's1',
+            url: 'https://v2.tauri.app',
+            title: 'Tauri v2 Docs',
+            domain: 'v2.tauri.app',
+            order: 0,
+            status: 'reviewed',
           },
         ],
+        highlights: [
+          {
+            id: 'h1',
+            requestId,
+            sourceId: 's1',
+            sourceTitle: 'Tauri v2 Docs',
+            sourceUrl: 'https://v2.tauri.app',
+            passage: 'Only Orb connects to the backend.',
+            capturedAt: '2026-12-01T12:00:02Z',
+          },
+        ],
+        notes: [],
         citations: [],
+        validationStatus: 'passed',
+        validationNotes: 'Passed',
+        passed: true,
+        synthesisDisabled: true,
         timestamp: '2026-12-01T12:00:02Z',
       },
     });
@@ -425,14 +443,98 @@ describe('useOrbState Orb + Sidebar integration', () => {
     expect(orb.result.state.research.state).toBe('completed');
     expect(orb.result.orbVisualState).toBe('completed');
     expect(sidebar.result.state.research.state).toBe('completed');
-    expect(sidebar.result.state.research.finalAnswer).toBe(
-      'Orb owns the WebSocket and broadcasts state to Sidebar.',
-    );
+    expect(sidebar.result.state.research.highlights).toHaveLength(1);
     expect(sidebar.result.state.activityLog).toHaveLength(1);
     expect(orb.result.state.activityLog).toHaveLength(1);
   });
 
-  it('routes Sidebar stopResearch through IPC to Orb and settles into interrupted state', async () => {
+  it('forwards Sidebar review commands (saveHighlight, addNote, nextSource, skipSource, requestState) through IPC to Orb WebSocket', async () => {
+    const orb = mountHook({ role: 'orb', clientFactory: makeClientFactory() });
+    await flushMicrotasks();
+    sockets[0].triggerOpen();
+
+    const sidebar = mountHook({ role: 'sidebar' });
+    await flushMicrotasks();
+
+    expect(sidebar.result.submitResearch('Review commands test')).toBe(true);
+    const requestId = sidebar.result.state.research.requestId!;
+
+    sockets[0].emitBackendEvent({
+      type: 'source.queue_ready',
+      payload: {
+        requestId,
+        sources: [
+          {
+            id: 's1',
+            url: 'https://example.com/1',
+            title: 'Source 1',
+            order: 0,
+            status: 'queued',
+          },
+          {
+            id: 's2',
+            url: 'https://example.com/2',
+            title: 'Source 2',
+            order: 1,
+            status: 'queued',
+          },
+        ],
+        totalSources: 2,
+        timestamp: '2026-12-01T12:00:01Z',
+      },
+    });
+
+    sockets[0].emitBackendEvent({
+      type: 'source.active_changed',
+      payload: {
+        requestId,
+        sourceId: 's1',
+        url: 'https://example.com/1',
+        title: 'Source 1',
+        index: 1,
+        total: 2,
+        status: 'reviewing',
+        timestamp: '2026-12-01T12:00:02Z',
+      },
+    });
+
+    expect(sidebar.result.saveHighlight()).toBe(true);
+    expect(sidebar.result.addNote('s1', 'Important detail', 'h1')).toBe(true);
+    expect(sidebar.result.nextSource()).toBe(true);
+    expect(sidebar.result.skipSource()).toBe(true);
+    expect(sidebar.result.requestState()).toBe(true);
+
+    const sentCommands = sockets[0].sent.map((raw) => JSON.parse(raw));
+    expect(sentCommands).toEqual([
+      {
+        type: 'submit_research',
+        payload: { requestId, query: 'Review commands test', mode: 'text' },
+      },
+      {
+        type: 'save_highlight',
+        payload: { requestId, sourceId: 's1' },
+      },
+      {
+        type: 'add_note',
+        payload: { requestId, sourceId: 's1', text: 'Important detail', highlightId: 'h1' },
+      },
+      {
+        type: 'next_source',
+        payload: { requestId },
+      },
+      {
+        type: 'skip_source',
+        payload: { requestId },
+      },
+      {
+        type: 'request_state',
+        payload: { requestId },
+      },
+    ]);
+    expect(orb.result.state.research.activeSourceId).toBe('s1');
+  });
+
+  it('routes Sidebar stopResearch through IPC to Orb and settles into cancelled state', async () => {
     const orb = mountHook({ role: 'orb', clientFactory: makeClientFactory() });
     await flushMicrotasks();
     sockets[0].triggerOpen();
@@ -443,19 +545,6 @@ describe('useOrbState Orb + Sidebar integration', () => {
     expect(sidebar.result.submitResearch('Long running topic')).toBe(true);
     const requestId = sidebar.result.state.research.requestId!;
 
-    sockets[0].emitBackendEvent({
-      type: 'agent.status',
-      payload: {
-        requestId,
-        agentId: 'scout_swarm',
-        label: 'Scout Swarm',
-        status: 'running',
-        detail: 'Working',
-        timestamp: '2026-12-01T12:00:01Z',
-      },
-    });
-    expect(sidebar.result.state.research.state).toBe('research_running');
-
     expect(sidebar.result.stopResearch()).toBe(true);
     expect(sockets[0].sent).toHaveLength(2);
     expect(JSON.parse(sockets[0].sent[1])).toEqual({
@@ -464,7 +553,7 @@ describe('useOrbState Orb + Sidebar integration', () => {
     });
 
     sockets[0].emitBackendEvent({
-      type: 'research.stopped',
+      type: 'research.cancelled',
       payload: {
         requestId,
         reason: 'Stopped by user',
@@ -472,10 +561,10 @@ describe('useOrbState Orb + Sidebar integration', () => {
       },
     });
 
-    expect(orb.result.state.research.state).toBe('interrupted');
+    expect(orb.result.state.research.state).toBe('cancelled');
     expect(orb.result.orbVisualState).toBe('idle');
-    expect(sidebar.result.state.research.state).toBe('interrupted');
-    expect(sidebar.result.state.research.currentStep).toBe('Stopped: Stopped by user');
+    expect(sidebar.result.state.research.state).toBe('cancelled');
+    expect(sidebar.result.state.research.currentStep).toBe('Cancelled: Stopped by user');
   });
 
   it('restores active job and connection state when Sidebar closes and reopens via requestStateSync', async () => {
@@ -493,15 +582,23 @@ describe('useOrbState Orb + Sidebar integration', () => {
     sidebar1.unmount();
 
     sockets[0].emitBackendEvent({
-      type: 'synthesis.progress',
+      type: 'source.queue_ready',
       payload: {
         requestId,
-        progress: 75,
-        step: 'Synthesizing while sidebar closed',
+        sources: [
+          {
+            id: 's1',
+            url: 'https://example.com',
+            title: 'Example',
+            order: 0,
+            status: 'queued',
+          },
+        ],
+        totalSources: 1,
         timestamp: '2026-12-01T12:00:03Z',
       },
     });
-    expect(orb.result.state.research.synthesisProgress).toBe(75);
+    expect(orb.result.state.research.state).toBe('awaiting_review');
 
     // Reopen sidebar -> requests state sync from Orb
     const sidebar2 = mountHook({ role: 'sidebar' });
@@ -509,9 +606,8 @@ describe('useOrbState Orb + Sidebar integration', () => {
 
     expect(sidebar2.result.state.connectionStatus).toBe('connected');
     expect(sidebar2.result.state.research.requestId).toBe(requestId);
-    expect(sidebar2.result.state.research.state).toBe('synthesis_running');
-    expect(sidebar2.result.state.research.synthesisProgress).toBe(75);
-    expect(sidebar2.result.state.research.currentStep).toBe('Synthesizing while sidebar closed');
+    expect(sidebar2.result.state.research.state).toBe('awaiting_review');
+    expect(sidebar2.result.state.research.sources).toHaveLength(1);
   });
 
   it('surfaces research.failed error and allows subsequent research submission', async () => {
@@ -544,7 +640,7 @@ describe('useOrbState Orb + Sidebar integration', () => {
     const secondRequestId = sidebar.result.state.research.requestId!;
     expect(secondRequestId).not.toBe(firstRequestId);
     expect(orb.result.state.research.requestId).toBe(secondRequestId);
-    expect(orb.result.state.research.state).toBe('request_submitted');
+    expect(orb.result.state.research.state).toBe('discovering');
     expect(sockets[0].sent).toHaveLength(2);
   });
 

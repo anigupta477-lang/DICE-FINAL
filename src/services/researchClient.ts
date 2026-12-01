@@ -22,16 +22,20 @@ export interface ResearchClientOptions {
 
 const VALID_BACKEND_EVENT_TYPES = new Set<BackendEvent['type']>([
   'research.submitted',
-  'agent.status',
-  'source.discovered',
-  'source.processing',
-  'source.completed',
-  'synthesis.progress',
+  'sources.discovered',
+  'source.queue_ready',
+  'source.active_changed',
+  'highlight.saved',
+  'note.saved',
+  'source.reviewed',
+  'source.skipped',
+  'source.failed',
   'gatekeeper.validation',
   'research.completed',
   'research.failed',
-  'research.stopped',
-  'research.resumed',
+  'research.cancelled',
+  'research.state',
+  'agent.status',
   'pong',
   'error',
 ]);
@@ -49,12 +53,18 @@ export function parseBackendEvent(raw: string): BackendEvent | null {
     }
 
     const candidate = parsed as { type: unknown; payload: unknown };
-    if (
-      typeof candidate.type !== 'string' ||
-      !VALID_BACKEND_EVENT_TYPES.has(candidate.type as BackendEvent['type']) ||
-      typeof candidate.payload !== 'object' ||
-      candidate.payload === null
-    ) {
+    if (typeof candidate.type !== 'string' || typeof candidate.payload !== 'object' || candidate.payload === null) {
+      return null;
+    }
+
+    if (candidate.type === 'research.stopped') {
+      return {
+        type: 'research.cancelled',
+        payload: candidate.payload,
+      } as BackendEvent;
+    }
+
+    if (!VALID_BACKEND_EVENT_TYPES.has(candidate.type as BackendEvent['type'])) {
       return null;
     }
 
@@ -197,6 +207,36 @@ export class ResearchClient {
     });
   }
 
+  saveHighlight(requestId: string, sourceId?: string): boolean {
+    return this.sendCommand({
+      type: 'save_highlight',
+      payload: sourceId ? { requestId, sourceId } : { requestId },
+    });
+  }
+
+  addNote(requestId: string, sourceId: string, text: string, highlightId?: string): boolean {
+    return this.sendCommand({
+      type: 'add_note',
+      payload: highlightId
+        ? { requestId, sourceId, text, highlightId }
+        : { requestId, sourceId, text },
+    });
+  }
+
+  nextSource(requestId: string): boolean {
+    return this.sendCommand({
+      type: 'next_source',
+      payload: { requestId },
+    });
+  }
+
+  skipSource(requestId: string): boolean {
+    return this.sendCommand({
+      type: 'skip_source',
+      payload: { requestId },
+    });
+  }
+
   stopResearch(requestId: string): boolean {
     return this.sendCommand({
       type: 'stop_research',
@@ -204,15 +244,15 @@ export class ResearchClient {
     });
   }
 
-  resumeResearch(requestId: string): boolean {
+  requestState(requestId?: string): boolean {
     return this.sendCommand({
-      type: 'resume_research',
-      payload: { requestId },
+      type: 'request_state',
+      payload: requestId ? { requestId } : {},
     });
   }
 
   ping(): boolean {
-    return this.sendCommand({ type: 'ping' });
+    return this.sendCommand({ type: 'ping', payload: {} });
   }
 
   private scheduleReconnect(): void {

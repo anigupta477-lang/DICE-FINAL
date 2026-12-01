@@ -1,7 +1,7 @@
 import { invoke } from '@tauri-apps/api/core';
 import { emit, listen, type UnlistenFn } from '@tauri-apps/api/event';
 import { getCurrentWindow } from '@tauri-apps/api/window';
-import type { ShortcutStatus } from '../types/dice';
+import type { ClientCommand, ShortcutStatus } from '../types/dice';
 
 export interface OrbPosition {
   x: number;
@@ -18,27 +18,7 @@ export interface BackendStatusPayload {
   error: string | null;
 }
 
-export type ResearchCommandMessage =
-  | {
-      type: 'submit_research';
-      payload: {
-        requestId: string;
-        query: string;
-        mode?: 'voice' | 'text';
-      };
-    }
-  | {
-      type: 'stop_research';
-      payload: {
-        requestId: string;
-      };
-    }
-  | {
-      type: 'resume_research';
-      payload: {
-        requestId: string;
-      };
-    };
+export type ResearchCommandMessage = Exclude<ClientCommand, { type: 'ping' }>;
 
 export const DICE_EVENTS = {
   SIDEBAR_VISIBILITY: 'dice://sidebar-visibility',

@@ -9,7 +9,6 @@ from fastapi.middleware.cors import CORSMiddleware
 
 from app.adapters.research_engine import ResearchEngineAdapter, build_research_engine_adapter
 from app.agents.gatekeeper.agent import GatekeeperAgent
-from app.agents.synthesis.agent import SynthesisAgent
 from app.api.health import router as health_router
 from app.api.websocket import router as websocket_router
 from app.config import Settings, get_settings
@@ -19,6 +18,7 @@ from app.orchestration.job_manager import JobManager
 from app.orchestration.logbook import WorkflowLogbook
 from app.providers.bedrock import BedrockClient
 from app.providers.ollama import OllamaClient
+from app.storage.session_store import SessionStore
 
 
 def create_app(
@@ -39,15 +39,15 @@ def create_app(
         llm_client = OllamaClient(cfg)
     engine = research_engine or build_research_engine_adapter(cfg)
     logbook = WorkflowLogbook(cfg.dice_logbook_path)
-    job_manager = JobManager()
-    synthesis_agent = SynthesisAgent(cfg, llm_client)
-    gatekeeper_agent = GatekeeperAgent(cfg, llm_client)
+    session_store = SessionStore(cfg.dice_sessions_dir)
+    job_manager = JobManager(session_store=session_store)
+    gatekeeper_agent = GatekeeperAgent(cfg, None)
     coordinator = ResearchCoordinator(
         settings=cfg,
         research_engine=engine,
-        synthesis_agent=synthesis_agent,
         gatekeeper_agent=gatekeeper_agent,
         broadcast=job_manager.broadcast,
+        session_store=session_store,
         logbook=logbook,
     )
     job_manager.set_coordinator(coordinator)

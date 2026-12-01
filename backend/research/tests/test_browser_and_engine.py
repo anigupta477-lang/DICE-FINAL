@@ -11,9 +11,9 @@ import pytest
 import respx
 from playwright.async_api import Browser, BrowserContext, Page, async_playwright
 
-from app.adapters.research_engine import HemantResearchEngineAdapter
+from app.adapters.research_engine import RealResearchEngineAdapter
 from research import browser as browser_mod
-from research import engine as engine_mod
+from research import discovery as discovery_mod
 from research.browser import ResearchBrowserSession
 from research.config import ResearchConfig
 from research.engine import run_research
@@ -488,11 +488,11 @@ async def test_error_redaction_in_results_and_logs(
     assert f"Bearer {secret_key}" not in caplog.text
 
 
-async def test_hemant_adapter_end_to_end_compatibility(
+async def test_real_adapter_end_to_end_compatibility(
     local_research_server: tuple[str, LocalServerState],
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """Scenario 20: HemantResearchEngineAdapter('research:run_research') end-to-end invocation."""
+    """Scenario 20: RealResearchEngineAdapter discovery + interactive browser session end-to-end."""
     base_url, _ = local_research_server
     monkeypatch.setenv("TAVILY_API_KEY", "tvly-adapter-key-123")
     monkeypatch.setenv("DICE_RESEARCH_HEADLESS", "true")
@@ -500,31 +500,33 @@ async def test_hemant_adapter_end_to_end_compatibility(
 
     orig_cfg_cls = ResearchConfig
     monkeypatch.setattr(
-        engine_mod,
-        "ResearchConfig",
-        lambda **kwargs: orig_cfg_cls(allow_private_urls=True, **kwargs),
+        "research.config.ResearchConfig",
+        lambda **kwargs: orig_cfg_cls(**{**kwargs, "allow_private_urls": True, "headless": True}),
     )
 
-    events: list[ResearchProgressEvent] = []
-    adapter = HemantResearchEngineAdapter("research:run_research")
+    adapter = RealResearchEngineAdapter()
 
     tavily_results = [
         {"url": f"{base_url}/article-1", "title": "Surface Codes", "score": 0.95},
         {"url": f"{base_url}/article-2", "title": "Neutral Atoms", "score": 0.85},
     ]
 
-    with _mock_tavily_results(tavily_results):
-        result = await adapter.run(
+    with respx.mock:
+        respx.post(TAVILY_URL).mock(
+            return_value=httpx.Response(200, json={"results": tavily_results})
+        )
+        discovered = await adapter.discover_sources(
             "quantum error correction",
-            request_id="req-adapter-1",
             max_sources=2,
-            progress_callback=events.append,
         )
 
-    assert result.completion_status == "completed"
-    assert len(result.sources_discovered) == 2
-    assert len(result.sources_processed) == 2
-    assert len(result.evidence_references) >= 2
-    assert len(result.citation_metadata) == 2
-    assert events[0].event_type == "discovery_started"
-    assert events[-1].event_type == "discovery_completed"
+    assert len(discovered) == 2
+    assert discovered[0].url == f"{base_url}/article-1"
+
+    session = await adapter.open_browser_session()
+    try:
+        opened = await session.open_source(discovered[0].url)
+        assert opened.final_url == f"{base_url}/article-1"
+        assert opened.status_code == 200
+    finally:
+        await session.close()

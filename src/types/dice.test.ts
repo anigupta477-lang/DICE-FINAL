@@ -12,6 +12,7 @@ describe('deriveOrbVisualState & reduceDiceState', () => {
     expect(state.orbVisualState).toBe('idle');
     expect(state.connectionStatus).toBe('disconnected');
     expect(state.research.state).toBe('idle');
+    expect(state.research.synthesisDisabled).toBe(true);
     expect(deriveOrbVisualState(state)).toBe('idle');
   });
 
@@ -26,121 +27,183 @@ describe('deriveOrbVisualState & reduceDiceState', () => {
     expect(state.orbVisualState).toBe('idle');
   });
 
-  it('walks through the full 9-event research lifecycle cleanly', () => {
+  it('maps every ResearchState to the expected OrbVisualState', () => {
+    const base = createInitialDiceState();
+
+    expect(
+      deriveOrbVisualState({ ...base, research: { ...base.research, state: 'discovering' } }),
+    ).toBe('processing');
+    expect(
+      deriveOrbVisualState({ ...base, research: { ...base.research, state: 'awaiting_review' } }),
+    ).toBe('working');
+    expect(
+      deriveOrbVisualState({ ...base, research: { ...base.research, state: 'reviewing' } }),
+    ).toBe('working');
+    expect(
+      deriveOrbVisualState({ ...base, research: { ...base.research, state: 'completed' } }),
+    ).toBe('completed');
+    expect(
+      deriveOrbVisualState({ ...base, research: { ...base.research, state: 'failed' } }),
+    ).toBe('error');
+    expect(
+      deriveOrbVisualState({ ...base, research: { ...base.research, state: 'cancelled' } }),
+    ).toBe('idle');
+    expect(
+      deriveOrbVisualState({
+        ...base,
+        connectionStatus: 'error',
+        research: { ...base.research, state: 'cancelled' },
+      }),
+    ).toBe('error');
+  });
+
+  it('walks through the full human-in-the-loop research lifecycle cleanly', () => {
     let state = createInitialDiceState();
 
-    // 1. research.submitted -> processing
-    const submitted: BackendEvent = {
-      type: 'research.submitted',
-      payload: {
-        requestId: 'req-1',
-        query: 'How does Tauri v2 handle multi-window IPC?',
-        timestamp: '2026-12-01T12:00:00Z',
-      },
-    };
-    state = reduceDiceState(state, { type: 'BACKEND_EVENT', event: submitted });
-    expect(state.research.state).toBe('request_submitted');
-    expect(state.orbVisualState).toBe('processing');
-
-    // 2. agent.status -> working
+    // 1. research.submitted -> discovering / processing
     state = reduceDiceState(state, {
       type: 'BACKEND_EVENT',
       event: {
-        type: 'agent.status',
+        type: 'research.submitted',
         payload: {
           requestId: 'req-1',
-          agentId: 'scout_swarm',
-          label: 'Scout Swarm',
-          status: 'running',
-          detail: 'Searching documentation',
+          query: 'How does Tauri v2 handle multi-window IPC?',
+          timestamp: '2026-12-01T12:00:00Z',
+        },
+      },
+    });
+    expect(state.research.state).toBe('discovering');
+    expect(state.orbVisualState).toBe('processing');
+
+    // 2. sources.discovered
+    state = reduceDiceState(state, {
+      type: 'BACKEND_EVENT',
+      event: {
+        type: 'sources.discovered',
+        payload: {
+          requestId: 'req-1',
+          sources: [
+            {
+              id: 's1',
+              url: 'https://v2.tauri.app',
+              title: 'Tauri v2 Docs',
+              domain: 'v2.tauri.app',
+              order: 0,
+              status: 'queued',
+            },
+            {
+              id: 's2',
+              url: 'https://github.com/tauri-apps/tauri',
+              title: 'Tauri Repo',
+              domain: 'github.com',
+              order: 1,
+              status: 'queued',
+            },
+          ],
           timestamp: '2026-12-01T12:00:01Z',
         },
       },
     });
-    expect(state.research.state).toBe('research_running');
-    expect(state.orbVisualState).toBe('working');
-    expect(state.agents.scout_swarm.status).toBe('running');
-    expect(state.activityLog).toHaveLength(1);
+    expect(state.research.sources).toHaveLength(2);
+    expect(state.research.totalSources).toBe(2);
 
-    // 3. source.discovered
+    // 3. source.queue_ready -> awaiting_review / working
     state = reduceDiceState(state, {
       type: 'BACKEND_EVENT',
       event: {
-        type: 'source.discovered',
+        type: 'source.queue_ready',
         payload: {
           requestId: 'req-1',
-          sources: [
-            { id: 's1', url: 'https://v2.tauri.app', title: 'Tauri v2 Docs', domain: 'v2.tauri.app' },
-            { id: 's2', url: 'https://github.com/tauri-apps/tauri', title: 'Tauri Repo' },
-          ],
+          sources: state.research.sources,
+          totalSources: 2,
           timestamp: '2026-12-01T12:00:02Z',
         },
       },
     });
-    expect(state.research.totalSources).toBe(2);
-    expect(state.research.sources).toHaveLength(2);
+    expect(state.research.state).toBe('awaiting_review');
+    expect(state.orbVisualState).toBe('working');
 
-    // 4. source.processing (sequential)
+    // 4. source.active_changed -> reviewing
     state = reduceDiceState(state, {
       type: 'BACKEND_EVENT',
       event: {
-        type: 'source.processing',
+        type: 'source.active_changed',
         payload: {
           requestId: 'req-1',
           sourceId: 's1',
           url: 'https://v2.tauri.app',
           title: 'Tauri v2 Docs',
+          domain: 'v2.tauri.app',
           index: 1,
           total: 2,
+          status: 'reviewing',
           timestamp: '2026-12-01T12:00:03Z',
         },
       },
     });
-    expect(state.research.state).toBe('source_processing');
+    expect(state.research.state).toBe('reviewing');
     expect(state.research.activeSourceId).toBe('s1');
-    expect(state.orbVisualState).toBe('working');
+    expect(state.research.sources[0].status).toBe('reviewing');
 
-    // 5. source.completed
+    // 5. highlight.saved & note.saved
     state = reduceDiceState(state, {
       type: 'BACKEND_EVENT',
       event: {
-        type: 'source.completed',
+        type: 'highlight.saved',
         payload: {
           requestId: 'req-1',
-          sourceId: 's1',
-          status: 'completed',
-          snippet: 'Multi-window events use emit and listen.',
+          highlight: {
+            id: 'h1',
+            requestId: 'req-1',
+            sourceId: 's1',
+            sourceTitle: 'Tauri v2 Docs',
+            sourceUrl: 'https://v2.tauri.app',
+            passage: 'Events can be emitted to specific windows using emitTo.',
+            capturedAt: '2026-12-01T12:00:04Z',
+          },
           timestamp: '2026-12-01T12:00:04Z',
         },
       },
     });
-    expect(state.research.processedSources).toBe(1);
-    expect(state.research.activeSourceId).toBeNull();
-
-    // 6. synthesis.progress
     state = reduceDiceState(state, {
       type: 'BACKEND_EVENT',
       event: {
-        type: 'synthesis.progress',
+        type: 'note.saved',
         payload: {
           requestId: 'req-1',
-          progress: 65,
-          step: 'Synthesizing findings',
-          findings: [
-            {
-              id: 'f1',
-              title: 'Event Relay',
-              summary: 'Tauri v2 relays events across labeled windows.',
-              sourceIds: ['s1'],
-            },
-          ],
+          note: {
+            id: 'n1',
+            requestId: 'req-1',
+            sourceId: 's1',
+            highlightId: 'h1',
+            text: 'Use emitTo for targeted window updates.',
+            createdAt: '2026-12-01T12:00:05Z',
+          },
           timestamp: '2026-12-01T12:00:05Z',
         },
       },
     });
-    expect(state.research.state).toBe('synthesis_running');
-    expect(state.research.synthesisProgress).toBe(65);
-    expect(state.research.findings).toHaveLength(1);
+    expect(state.research.highlights).toHaveLength(1);
+    expect(state.research.notes).toHaveLength(1);
+
+    // 6. source.reviewed & source.skipped
+    state = reduceDiceState(state, {
+      type: 'BACKEND_EVENT',
+      event: {
+        type: 'source.reviewed',
+        payload: { requestId: 'req-1', sourceId: 's1', timestamp: '2026-12-01T12:00:06Z' },
+      },
+    });
+    state = reduceDiceState(state, {
+      type: 'BACKEND_EVENT',
+      event: {
+        type: 'source.skipped',
+        payload: { requestId: 'req-1', sourceId: 's2', timestamp: '2026-12-01T12:00:07Z' },
+      },
+    });
+    expect(state.research.processedSources).toBe(2);
+    expect(state.research.sources[0].status).toBe('reviewed');
+    expect(state.research.sources[1].status).toBe('skipped');
 
     // 7. gatekeeper.validation
     state = reduceDiceState(state, {
@@ -150,42 +213,51 @@ describe('deriveOrbVisualState & reduceDiceState', () => {
         payload: {
           requestId: 'req-1',
           status: 'passed',
-          notes: 'All citations verified',
-          timestamp: '2026-12-01T12:00:06Z',
+          passed: true,
+          notes: 'Deterministic evidence checks passed',
+          timestamp: '2026-12-01T12:00:08Z',
         },
       },
     });
-    expect(state.research.state).toBe('validation_running');
     expect(state.research.validationStatus).toBe('passed');
+    expect(state.research.validationPassed).toBe(true);
 
-    // 8. research.completed -> completed
+    // 8. research.completed
     state = reduceDiceState(state, {
       type: 'BACKEND_EVENT',
       event: {
         type: 'research.completed',
         payload: {
           requestId: 'req-1',
-          finalAnswer: 'Tauri v2 uses AppHandle::emit to broadcast events.',
-          findings: state.research.findings,
+          query: 'How does Tauri v2 handle multi-window IPC?',
+          sources: state.research.sources,
+          highlights: state.research.highlights,
+          notes: state.research.notes,
           citations: [
             {
               id: 'c1',
+              sourceId: 's1',
               title: 'Tauri v2 Docs',
               url: 'https://v2.tauri.app',
               domain: 'v2.tauri.app',
+              quote: 'Events can be emitted to specific windows using emitTo.',
             },
           ],
-          timestamp: '2026-12-01T12:00:07Z',
+          validationStatus: 'passed',
+          validationNotes: 'Deterministic evidence checks passed',
+          passed: true,
+          synthesisDisabled: true,
+          timestamp: '2026-12-01T12:00:09Z',
         },
       },
     });
     expect(state.research.state).toBe('completed');
     expect(state.orbVisualState).toBe('completed');
-    expect(state.research.synthesisProgress).toBe(100);
+    expect(state.research.synthesisDisabled).toBe(true);
     expect(state.research.citations).toHaveLength(1);
   });
 
-  it('handles stop, resume, and failure transitions', () => {
+  it('handles cancellation, source failure, and research failure', () => {
     let state = createInitialDiceState();
     state = reduceDiceState(state, {
       type: 'LOCAL_SUBMIT_RESEARCH',
@@ -193,344 +265,215 @@ describe('deriveOrbVisualState & reduceDiceState', () => {
       query: 'Test query',
       timestamp: '2026-12-01T12:00:00Z',
     });
+    expect(state.research.state).toBe('discovering');
     expect(state.orbVisualState).toBe('processing');
 
-    // 9. stop & resume
     state = reduceDiceState(state, {
       type: 'BACKEND_EVENT',
       event: {
-        type: 'research.stopped',
+        type: 'research.cancelled',
         payload: {
           requestId: 'req-2',
-          reason: 'Paused by user',
+          reason: 'Stopped by user',
           timestamp: '2026-12-01T12:00:01Z',
         },
       },
     });
-    expect(state.research.state).toBe('interrupted');
+    expect(state.research.state).toBe('cancelled');
     expect(state.orbVisualState).toBe('idle');
 
-    state = reduceDiceState(state, {
-      type: 'BACKEND_EVENT',
-      event: {
-        type: 'research.resumed',
-        payload: {
-          requestId: 'req-2',
-          resumedState: 'synthesis_running',
-          timestamp: '2026-12-01T12:00:02Z',
-        },
-      },
-    });
-    expect(state.research.state).toBe('synthesis_running');
-    expect(state.orbVisualState).toBe('working');
-
-    // failure -> error
     state = reduceDiceState(state, {
       type: 'BACKEND_EVENT',
       event: {
         type: 'research.failed',
         payload: {
           requestId: 'req-2',
-          error: 'Timeout',
-          timestamp: '2026-12-01T12:00:03Z',
+          error: 'Browser failed to launch',
+          timestamp: '2026-12-01T12:00:02Z',
         },
       },
     });
     expect(state.research.state).toBe('failed');
     expect(state.orbVisualState).toBe('error');
-    expect(state.research.errorMessage).toBe('Timeout');
+    expect(state.research.errorMessage).toBe('Browser failed to launch');
+  });
+
+  it('unlocks research state when stop_research returns JOB_NOT_ACTIVE', () => {
+    let state = createInitialDiceState();
+    state = reduceDiceState(state, {
+      type: 'LOCAL_SUBMIT_RESEARCH',
+      requestId: 'req-desync',
+      query: 'Test query',
+      timestamp: '2026-12-01T12:00:00Z',
+    });
+    expect(state.research.state).toBe('discovering');
+
+    state = reduceDiceState(state, {
+      type: 'BACKEND_EVENT',
+      event: {
+        type: 'error',
+        payload: {
+          code: 'JOB_NOT_ACTIVE',
+          message: 'No active job found',
+          requestId: 'req-desync',
+          command: 'stop_research',
+          timestamp: '2026-12-01T12:00:05Z',
+        },
+      },
+    });
+    expect(state.research.state).toBe('cancelled');
+    expect(state.research.actionError).toBeNull();
+    expect(state.orbVisualState).toBe('idle');
   });
 
   it('ignores old or unrelated requestId events without clobbering the active job', () => {
     let state = createInitialDiceState();
 
-    // Events before any active requestId are ignored
-    const orphanAgentEvent: BackendEvent = {
-      type: 'agent.status',
+    const orphanEvent: BackendEvent = {
+      type: 'highlight.saved',
       payload: {
-        requestId: 'req-old',
-        agentId: 'scout_swarm',
-        label: 'Scout Swarm',
-        status: 'running',
-        detail: 'Stale job',
-        timestamp: '2026-12-01T11:59:00Z',
+        requestId: 'req-orphan',
+        highlight: {
+          id: 'h-orphan',
+          requestId: 'req-orphan',
+          sourceId: 's1',
+          sourceTitle: 'Orphan',
+          sourceUrl: 'https://example.com',
+          passage: 'Orphan text',
+          capturedAt: '2026-12-01T12:00:00Z',
+        },
+        timestamp: '2026-12-01T12:00:00Z',
       },
     };
-    expect(reduceDiceState(state, { type: 'BACKEND_EVENT', event: orphanAgentEvent })).toBe(state);
+    state = reduceDiceState(state, { type: 'BACKEND_EVENT', event: orphanEvent });
+    expect(state.research.state).toBe('idle');
+    expect(state.research.highlights).toHaveLength(0);
 
-    // Start active job req-active and advance it
     state = reduceDiceState(state, {
-      type: 'BACKEND_EVENT',
-      event: {
-        type: 'research.submitted',
-        payload: {
-          requestId: 'req-active',
-          query: 'Active query',
-          timestamp: '2026-12-01T12:00:00Z',
-        },
-      },
-    });
-    state = reduceDiceState(state, {
-      type: 'BACKEND_EVENT',
-      event: {
-        type: 'source.discovered',
-        payload: {
-          requestId: 'req-active',
-          sources: [{ id: 's1', url: 'https://example.com', title: 'Example' }],
-          timestamp: '2026-12-01T12:00:01Z',
-        },
-      },
-    });
-    state = reduceDiceState(state, {
-      type: 'BACKEND_EVENT',
-      event: {
-        type: 'synthesis.progress',
-        payload: {
-          requestId: 'req-active',
-          progress: 40,
-          step: 'Synthesizing active job',
-          timestamp: '2026-12-01T12:00:02Z',
-        },
-      },
+      type: 'LOCAL_SUBMIT_RESEARCH',
+      requestId: 'req-active',
+      query: 'Active query',
+      timestamp: '2026-12-01T12:01:00Z',
     });
 
-    const staleEvents: BackendEvent[] = [
-      {
-        type: 'agent.status',
-        payload: {
-          requestId: 'req-old',
-          agentId: 'synthesis',
-          label: 'Synthesis',
-          status: 'error',
-          detail: 'Old error',
-          timestamp: '2026-12-01T12:00:03Z',
-        },
-      },
-      {
-        type: 'source.discovered',
-        payload: {
-          requestId: 'req-old',
-          sources: [{ id: 's-old', url: 'https://old.example', title: 'Old' }],
-          timestamp: '2026-12-01T12:00:03Z',
-        },
-      },
-      {
-        type: 'source.processing',
-        payload: {
-          requestId: 'req-old',
-          sourceId: 's-old',
-          url: 'https://old.example',
-          title: 'Old',
-          index: 1,
-          total: 1,
-          timestamp: '2026-12-01T12:00:03Z',
-        },
-      },
-      {
-        type: 'source.completed',
-        payload: {
-          requestId: 'req-old',
-          sourceId: 's-old',
-          status: 'failed',
-          timestamp: '2026-12-01T12:00:03Z',
-        },
-      },
-      {
-        type: 'synthesis.progress',
-        payload: {
-          requestId: 'req-old',
-          progress: 99,
-          step: 'Wrong step',
-          timestamp: '2026-12-01T12:00:03Z',
-        },
-      },
-      {
-        type: 'gatekeeper.validation',
-        payload: {
-          requestId: 'req-old',
-          status: 'failed',
-          notes: 'Wrong validation',
-          timestamp: '2026-12-01T12:00:03Z',
-        },
-      },
-      {
-        type: 'research.completed',
-        payload: {
-          requestId: 'req-old',
-          finalAnswer: 'Wrong answer',
-          findings: [],
-          citations: [],
-          timestamp: '2026-12-01T12:00:03Z',
-        },
-      },
-      {
+    state = reduceDiceState(state, {
+      type: 'BACKEND_EVENT',
+      event: {
         type: 'research.failed',
         payload: {
           requestId: 'req-old',
-          error: 'Wrong failure',
-          timestamp: '2026-12-01T12:00:03Z',
+          error: 'Old job failed',
+          timestamp: '2026-12-01T12:01:01Z',
         },
       },
-      {
-        type: 'research.stopped',
-        payload: {
-          requestId: 'req-old',
-          reason: 'Wrong stop',
-          timestamp: '2026-12-01T12:00:03Z',
-        },
-      },
-    ];
-
-    for (const event of staleEvents) {
-      const next = reduceDiceState(state, { type: 'BACKEND_EVENT', event });
-      expect(next).toBe(state);
-    }
+    });
 
     expect(state.research.requestId).toBe('req-active');
-    expect(state.research.state).toBe('synthesis_running');
-    expect(state.research.synthesisProgress).toBe(40);
-    expect(state.research.sources).toHaveLength(1);
-    expect(state.research.finalAnswer).toBeNull();
+    expect(state.research.state).toBe('discovering');
     expect(state.research.errorMessage).toBeNull();
   });
 
-  it('handles connection-level pong and error events without clobbering active job', () => {
+  it('applies research.state idempotently without duplicating sources, highlights, or notes', () => {
     let state = createInitialDiceState();
-    state = reduceDiceState(state, {
-      type: 'LOCAL_SUBMIT_RESEARCH',
-      requestId: 'req-conn',
-      query: 'Check connection events',
-      timestamp: '2026-12-01T12:00:00Z',
-    });
-
-    const afterPong = reduceDiceState(state, {
-      type: 'BACKEND_EVENT',
-      event: {
-        type: 'pong',
-        payload: { timestamp: '2026-12-01T12:00:01Z' },
-      },
-    });
-    expect(afterPong).toBe(state);
-
-    const afterError = reduceDiceState(state, {
-      type: 'BACKEND_EVENT',
-      event: {
-        type: 'error',
-        payload: {
-          code: 'RATE_LIMIT',
-          message: 'Slow down',
-          timestamp: '2026-12-01T12:00:02Z',
-        },
-      },
-    });
-    expect(afterError).toBe(state);
-    expect(afterError.research.requestId).toBe('req-conn');
-    expect(afterError.research.state).toBe('request_submitted');
-  });
-
-  it('handles reconnect replay for same active requestId without resetting state or duplicating activityLog', () => {
-    let state = createInitialDiceState();
-    state = reduceDiceState(state, {
-      type: 'BACKEND_EVENT',
-      event: {
-        type: 'research.submitted',
-        payload: {
-          requestId: 'req-replay',
-          query: 'Replay test',
-          timestamp: '2026-12-01T12:00:00Z',
-        },
-      },
-    });
-
-    const agentEvent: BackendEvent = {
-      type: 'agent.status',
+    const stateEvent: BackendEvent = {
+      type: 'research.state',
       payload: {
-        requestId: 'req-replay',
-        agentId: 'scout_swarm',
-        label: 'Scout Swarm',
-        status: 'running',
-        detail: 'Collecting sources',
-        timestamp: '2026-12-01T12:00:01Z',
+        requestId: 'req-sync',
+        state: 'reviewing',
+        query: 'Sync query',
+        sources: [
+          {
+            id: 's1',
+            url: 'https://example.com/1',
+            title: 'Source 1',
+            domain: 'example.com',
+            order: 0,
+            status: 'reviewing',
+          },
+          {
+            id: 's1',
+            url: 'https://example.com/1',
+            title: 'Source 1',
+            domain: 'example.com',
+            order: 0,
+            status: 'reviewing',
+          },
+        ],
+        activeSourceId: 's1',
+        highlights: [
+          {
+            id: 'h1',
+            requestId: 'req-sync',
+            sourceId: 's1',
+            sourceTitle: 'Source 1',
+            sourceUrl: 'https://example.com/1',
+            passage: 'Verbatim quote',
+            capturedAt: '2026-12-01T12:00:00Z',
+          },
+          {
+            id: 'h1',
+            requestId: 'req-sync',
+            sourceId: 's1',
+            sourceTitle: 'Source 1',
+            sourceUrl: 'https://example.com/1',
+            passage: 'Verbatim quote',
+            capturedAt: '2026-12-01T12:00:00Z',
+          },
+        ],
+        notes: [
+          {
+            id: 'n1',
+            requestId: 'req-sync',
+            sourceId: 's1',
+            highlightId: 'h1',
+            text: 'My note',
+            createdAt: '2026-12-01T12:00:01Z',
+          },
+        ],
+        citations: [],
+        validationStatus: 'pending',
+        synthesisDisabled: true,
+        error: null,
+        timestamp: '2026-12-01T12:00:02Z',
       },
     };
-    state = reduceDiceState(state, { type: 'BACKEND_EVENT', event: agentEvent });
-    state = reduceDiceState(state, {
-      type: 'BACKEND_EVENT',
-      event: {
-        type: 'source.discovered',
-        payload: {
-          requestId: 'req-replay',
-          sources: [{ id: 's1', url: 'https://example.com', title: 'Example' }],
-          timestamp: '2026-12-01T12:00:02Z',
-        },
-      },
-    });
 
-    // Replayed research.submitted for the same active requestId
-    state = reduceDiceState(state, {
-      type: 'BACKEND_EVENT',
-      event: {
-        type: 'research.submitted',
-        payload: {
-          requestId: 'req-replay',
-          query: 'Replay test',
-          timestamp: '2026-12-01T12:00:03Z',
-        },
-      },
-    });
-    expect(state.research.state).toBe('research_running');
+    state = reduceDiceState(state, { type: 'BACKEND_EVENT', event: stateEvent });
+    state = reduceDiceState(state, { type: 'BACKEND_EVENT', event: stateEvent });
+
+    expect(state.research.requestId).toBe('req-sync');
+    expect(state.research.state).toBe('reviewing');
     expect(state.research.sources).toHaveLength(1);
-    expect(state.activityLog).toHaveLength(1);
-    expect(state.research.updatedAt).toBe('2026-12-01T12:00:03Z');
-
-    // Replayed identical agent.status event
-    const afterReplayedAgent = reduceDiceState(state, {
-      type: 'BACKEND_EVENT',
-      event: agentEvent,
-    });
-    expect(afterReplayedAgent).toBe(state);
-    expect(afterReplayedAgent.activityLog).toHaveLength(1);
+    expect(state.research.highlights).toHaveLength(1);
+    expect(state.research.notes).toHaveLength(1);
   });
 
-  it('derives error visual state when connectionStatus is error and research is idle or interrupted', () => {
+  it('records inline actionError from error events for the active request', () => {
     let state = createInitialDiceState();
-    state = reduceDiceState(state, {
-      type: 'SET_CONNECTION_STATUS',
-      status: 'error',
-      error: 'Backend unavailable',
-    });
-    expect(state.research.state).toBe('idle');
-    expect(state.orbVisualState).toBe('error');
-    expect(deriveOrbVisualState(state)).toBe('error');
-
-    // Interrupted research with connection error also derives 'error'
     state = reduceDiceState(state, {
       type: 'LOCAL_SUBMIT_RESEARCH',
       requestId: 'req-err',
       query: 'Test',
-      timestamp: '2026-12-01T12:00:00Z',
     });
-    expect(state.orbVisualState).toBe('processing');
 
     state = reduceDiceState(state, {
       type: 'BACKEND_EVENT',
       event: {
-        type: 'research.stopped',
+        type: 'error',
         payload: {
+          code: 'EMPTY_SELECTION',
+          message: 'Select text in the browser before saving a highlight.',
           requestId: 'req-err',
-          timestamp: '2026-12-01T12:00:01Z',
+          command: 'save_highlight',
+          timestamp: '2026-12-01T12:00:00Z',
         },
       },
     });
-    expect(state.research.state).toBe('interrupted');
-    expect(state.orbVisualState).toBe('error');
+    expect(state.research.actionError).toBe(
+      'Select text in the browser before saving a highlight.',
+    );
 
-    // Recovering connection restores idle orb state
-    state = reduceDiceState(state, {
-      type: 'SET_CONNECTION_STATUS',
-      status: 'connected',
-    });
-    expect(state.connectionError).toBeNull();
-    expect(state.orbVisualState).toBe('idle');
+    state = reduceDiceState(state, { type: 'CLEAR_ACTION_ERROR' });
+    expect(state.research.actionError).toBeNull();
   });
 });

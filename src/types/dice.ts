@@ -8,14 +8,12 @@ export type OrbVisualState =
 
 export type ResearchState =
   | 'idle'
-  | 'request_submitted'
-  | 'research_running'
-  | 'source_processing'
-  | 'synthesis_running'
-  | 'validation_running'
+  | 'discovering'
+  | 'awaiting_review'
+  | 'reviewing'
   | 'completed'
   | 'failed'
-  | 'interrupted';
+  | 'cancelled';
 
 export type AgentId = 'scout_swarm' | 'synthesis' | 'gatekeeper';
 
@@ -38,31 +36,43 @@ export interface AgentActivityItem {
 
 export type SourceStatus =
   | 'queued'
-  | 'processing'
-  | 'completed'
-  | 'failed'
-  | 'skipped';
+  | 'reviewing'
+  | 'reviewed'
+  | 'skipped'
+  | 'failed';
 
 export interface SourceItem {
   id: string;
   url: string;
   title: string;
   domain?: string;
-  status: SourceStatus;
-  snippet?: string;
   order: number;
+  status: SourceStatus;
+  error?: string;
 }
 
-export interface FindingItem {
+export interface HighlightItem {
   id: string;
-  title: string;
-  summary: string;
-  confidence?: number;
-  sourceIds: string[];
+  requestId: string;
+  sourceId: string;
+  sourceTitle: string;
+  sourceUrl: string;
+  passage: string;
+  capturedAt: string;
+}
+
+export interface NoteItem {
+  id: string;
+  requestId: string;
+  sourceId: string;
+  highlightId?: string;
+  text: string;
+  createdAt: string;
 }
 
 export interface CitationItem {
   id: string;
+  sourceId?: string;
   title: string;
   url: string;
   domain?: string;
@@ -84,14 +94,17 @@ export interface ResearchProgressState {
   totalSources: number;
   processedSources: number;
   activeSourceId: string | null;
-  synthesisProgress: number;
   validationStatus: ValidationStatus;
   validationNotes?: string;
+  validationIssues?: string[];
+  validationPassed?: boolean;
+  synthesisDisabled: true;
   sources: SourceItem[];
-  findings: FindingItem[];
+  highlights: HighlightItem[];
+  notes: NoteItem[];
   citations: CitationItem[];
-  finalAnswer: string | null;
   errorMessage: string | null;
+  actionError: string | null;
   startedAt: string | null;
   updatedAt: string | null;
 }
@@ -135,19 +148,48 @@ export type ClientCommand =
       };
     }
   | {
+      type: 'save_highlight';
+      payload: {
+        requestId: string;
+        sourceId?: string;
+      };
+    }
+  | {
+      type: 'add_note';
+      payload: {
+        requestId: string;
+        sourceId: string;
+        text: string;
+        highlightId?: string;
+      };
+    }
+  | {
+      type: 'next_source';
+      payload: {
+        requestId: string;
+      };
+    }
+  | {
+      type: 'skip_source';
+      payload: {
+        requestId: string;
+      };
+    }
+  | {
       type: 'stop_research';
       payload: {
         requestId: string;
       };
     }
   | {
-      type: 'resume_research';
+      type: 'request_state';
       payload: {
-        requestId: string;
+        requestId?: string;
       };
     }
   | {
       type: 'ping';
+      payload?: Record<string, never>;
     };
 
 export type BackendEvent =
@@ -160,58 +202,75 @@ export type BackendEvent =
       };
     }
   | {
-      type: 'agent.status';
+      type: 'sources.discovered';
       payload: {
         requestId: string;
-        agentId: AgentId;
-        label: string;
-        status: AgentStatus;
-        detail?: string;
+        sources: SourceItem[];
         timestamp: string;
       };
     }
   | {
-      type: 'source.discovered';
+      type: 'source.queue_ready';
       payload: {
         requestId: string;
-        sources: Array<{
-          id: string;
-          url: string;
-          title: string;
-          domain?: string;
-        }>;
+        sources: SourceItem[];
+        totalSources: number;
         timestamp: string;
       };
     }
   | {
-      type: 'source.processing';
+      type: 'source.active_changed';
       payload: {
         requestId: string;
         sourceId: string;
         url: string;
         title: string;
+        domain?: string;
         index: number;
         total: number;
+        status: SourceStatus;
+        error?: string;
         timestamp: string;
       };
     }
   | {
-      type: 'source.completed';
+      type: 'highlight.saved';
+      payload: {
+        requestId: string;
+        highlight: HighlightItem;
+        timestamp: string;
+      };
+    }
+  | {
+      type: 'note.saved';
+      payload: {
+        requestId: string;
+        note: NoteItem;
+        timestamp: string;
+      };
+    }
+  | {
+      type: 'source.reviewed';
       payload: {
         requestId: string;
         sourceId: string;
-        status: 'completed' | 'failed' | 'skipped';
-        snippet?: string;
         timestamp: string;
       };
     }
   | {
-      type: 'synthesis.progress';
+      type: 'source.skipped';
       payload: {
         requestId: string;
-        progress: number;
-        step: string;
-        findings?: FindingItem[];
+        sourceId: string;
+        timestamp: string;
+      };
+    }
+  | {
+      type: 'source.failed';
+      payload: {
+        requestId: string;
+        sourceId: string;
+        error: string;
         timestamp: string;
       };
     }
@@ -220,7 +279,9 @@ export type BackendEvent =
       payload: {
         requestId: string;
         status: ValidationStatus;
-        notes?: string;
+        passed: boolean;
+        notes: string;
+        issues?: string[];
         timestamp: string;
       };
     }
@@ -228,9 +289,15 @@ export type BackendEvent =
       type: 'research.completed';
       payload: {
         requestId: string;
-        finalAnswer: string;
-        findings: FindingItem[];
+        query: string;
+        sources: SourceItem[];
+        highlights: HighlightItem[];
+        notes: NoteItem[];
         citations: CitationItem[];
+        validationStatus: 'passed' | 'failed';
+        validationNotes: string;
+        passed: boolean;
+        synthesisDisabled: true;
         timestamp: string;
       };
     }
@@ -243,7 +310,7 @@ export type BackendEvent =
       };
     }
   | {
-      type: 'research.stopped';
+      type: 'research.cancelled';
       payload: {
         requestId: string;
         reason?: string;
@@ -251,10 +318,32 @@ export type BackendEvent =
       };
     }
   | {
-      type: 'research.resumed';
+      type: 'research.state';
       payload: {
         requestId: string;
-        resumedState?: ResearchState;
+        state: ResearchState;
+        query: string;
+        sources: SourceItem[];
+        activeSourceId: string | null;
+        highlights: HighlightItem[];
+        notes: NoteItem[];
+        citations: CitationItem[];
+        validationStatus: ValidationStatus;
+        validationNotes?: string;
+        passed?: boolean;
+        synthesisDisabled: true;
+        error?: string | null;
+        timestamp: string;
+      };
+    }
+  | {
+      type: 'agent.status';
+      payload: {
+        requestId: string;
+        agentId: AgentId;
+        label: string;
+        status: AgentStatus;
+        detail?: string;
         timestamp: string;
       };
     }
@@ -286,9 +375,16 @@ export type DiceAction =
   | { type: 'SET_CONNECTION_STATUS'; status: ConnectionStatus; error?: string | null }
   | { type: 'SET_SHORTCUT_STATUS'; status: ShortcutStatus }
   | { type: 'LOCAL_SUBMIT_RESEARCH'; requestId: string; query: string; timestamp?: string }
+  | { type: 'CLEAR_ACTION_ERROR' }
   | { type: 'BACKEND_EVENT'; event: BackendEvent }
   | { type: 'SYNC_STATE'; state: DiceAppState }
   | { type: 'RESET_RESEARCH' };
+
+export const ACTIVE_RESEARCH_STATES = new Set<ResearchState>([
+  'discovering',
+  'awaiting_review',
+  'reviewing',
+]);
 
 export function createInitialAgents(timestamp = ''): Record<AgentId, AgentActivityItem> {
   return {
@@ -304,6 +400,7 @@ export function createInitialAgents(timestamp = ''): Record<AgentId, AgentActivi
       agentId: 'synthesis',
       label: 'Synthesis',
       status: 'idle',
+      detail: 'Disabled for V1',
       timestamp,
     },
     gatekeeper: {
@@ -325,13 +422,14 @@ export function createInitialResearchState(): ResearchProgressState {
     totalSources: 0,
     processedSources: 0,
     activeSourceId: null,
-    synthesisProgress: 0,
     validationStatus: 'pending',
+    synthesisDisabled: true,
     sources: [],
-    findings: [],
+    highlights: [],
+    notes: [],
     citations: [],
-    finalAnswer: null,
     errorMessage: null,
+    actionError: null,
     startedAt: null,
     updatedAt: null,
   };
@@ -366,17 +464,15 @@ export function deriveOrbVisualState(state: DiceAppState): OrbVisualState {
   switch (state.research.state) {
     case 'failed':
       return 'error';
-    case 'request_submitted':
+    case 'discovering':
       return 'processing';
-    case 'research_running':
-    case 'source_processing':
-    case 'synthesis_running':
-    case 'validation_running':
+    case 'awaiting_review':
+    case 'reviewing':
       return 'working';
     case 'completed':
       return 'completed';
     case 'idle':
-    case 'interrupted':
+    case 'cancelled':
       return state.connectionStatus === 'error' ? 'error' : 'idle';
     default:
       return 'idle';
@@ -400,9 +496,62 @@ function appendActivityLog(
   return next.length > maxItems ? next.slice(0, maxItems) : next;
 }
 
+function dedupeById<T extends { id: string }>(items: T[]): T[] {
+  const map = new Map<string, T>();
+  for (const item of items) {
+    map.set(item.id, item);
+  }
+  return Array.from(map.values());
+}
+
+function mergeSources(existing: SourceItem[], incoming: SourceItem[]): SourceItem[] {
+  const map = new Map<string, SourceItem>();
+  for (const src of existing) {
+    map.set(src.id, src);
+  }
+  for (const src of incoming) {
+    const prev = map.get(src.id);
+    map.set(src.id, prev ? { ...prev, ...src } : src);
+  }
+  return Array.from(map.values()).sort((a, b) => a.order - b.order);
+}
+
+function countProcessedSources(sources: SourceItem[]): number {
+  return sources.filter(
+    (s) => s.status === 'reviewed' || s.status === 'skipped' || s.status === 'failed',
+  ).length;
+}
+
 function reduceBackendEvent(state: DiceAppState, event: BackendEvent): DiceAppState {
-  if (event.type === 'pong' || event.type === 'error') {
+  if (event.type === 'pong') {
     return state;
+  }
+
+  if (event.type === 'error') {
+    const { code, command, message, requestId, timestamp } = event.payload;
+    if (requestId && state.research.requestId && requestId !== state.research.requestId) {
+      return state;
+    }
+    if (code === 'JOB_NOT_ACTIVE' && command === 'stop_research') {
+      return withDerivedOrb({
+        ...state,
+        research: {
+          ...state.research,
+          state: 'cancelled',
+          activeSourceId: null,
+          actionError: null,
+          currentStep: 'Cancelled',
+          updatedAt: timestamp,
+        },
+      });
+    }
+    return {
+      ...state,
+      research: {
+        ...state.research,
+        actionError: message,
+      },
+    };
   }
 
   if (event.type === 'research.submitted') {
@@ -426,10 +575,60 @@ function reduceBackendEvent(state: DiceAppState, event: BackendEvent): DiceAppSt
         ...createInitialResearchState(),
         requestId,
         query,
-        state: 'request_submitted',
-        currentStep: 'Request submitted',
+        state: 'discovering',
+        currentStep: 'Discovering sources...',
         startedAt: timestamp,
         updatedAt: timestamp,
+      },
+    });
+  }
+
+  if (event.type === 'research.state') {
+    const payload = event.payload;
+    if (
+      state.research.requestId &&
+      payload.requestId &&
+      payload.requestId !== state.research.requestId &&
+      state.research.state !== 'idle'
+    ) {
+      return state;
+    }
+
+    const sources = dedupeById(payload.sources).sort((a, b) => a.order - b.order);
+    const highlights = dedupeById(payload.highlights);
+    const notes = dedupeById(payload.notes);
+    const citations = dedupeById(payload.citations);
+    const processedSources = countProcessedSources(sources);
+
+    return withDerivedOrb({
+      ...state,
+      research: {
+        ...state.research,
+        requestId: payload.requestId || state.research.requestId,
+        query: payload.query,
+        state: payload.state,
+        sources,
+        totalSources: sources.length,
+        processedSources,
+        activeSourceId: payload.activeSourceId,
+        highlights,
+        notes,
+        citations,
+        validationStatus: payload.validationStatus,
+        validationNotes: payload.validationNotes,
+        validationPassed: payload.passed,
+        synthesisDisabled: true,
+        errorMessage: payload.error ?? null,
+        actionError: null,
+        currentStep:
+          payload.state === 'completed'
+            ? 'All sources reviewed'
+            : payload.state === 'awaiting_review'
+              ? 'Ready for review'
+              : payload.state === 'reviewing'
+                ? 'Reviewing source'
+                : state.research.currentStep,
+        updatedAt: payload.timestamp,
       },
     });
   }
@@ -459,10 +658,6 @@ function reduceBackendEvent(state: DiceAppState, event: BackendEvent): DiceAppSt
         detail,
         timestamp,
       };
-      const nextResearchState: ResearchState =
-        state.research.state === 'request_submitted' && status === 'running'
-          ? 'research_running'
-          : state.research.state;
 
       return withDerivedOrb({
         ...state,
@@ -473,108 +668,170 @@ function reduceBackendEvent(state: DiceAppState, event: BackendEvent): DiceAppSt
         activityLog: appendActivityLog(state.activityLog, item),
         research: {
           ...state.research,
-          state: nextResearchState,
           currentStep: detail || `${label}: ${status}`,
           updatedAt: timestamp,
         },
       });
     }
 
-    case 'source.discovered': {
+    case 'sources.discovered': {
       const { sources, timestamp } = event.payload;
-      const existingIds = new Set(state.research.sources.map((s) => s.id));
-      const newSources: SourceItem[] = sources
-        .filter((s) => !existingIds.has(s.id))
-        .map((s, idx) => ({
-          id: s.id,
-          url: s.url,
-          title: s.title,
-          domain: s.domain,
-          status: 'queued',
-          order: state.research.sources.length + idx,
-        }));
-      const merged = [...state.research.sources, ...newSources];
+      const merged = mergeSources(state.research.sources, sources);
 
       return withDerivedOrb({
         ...state,
         research: {
           ...state.research,
-          state: 'research_running',
+          state: 'discovering',
           totalSources: merged.length,
+          processedSources: countProcessedSources(merged),
           sources: merged,
+          actionError: null,
           currentStep: `Discovered ${merged.length} sources`,
           updatedAt: timestamp,
         },
       });
     }
 
-    case 'source.processing': {
-      const { sourceId, title, index, total, timestamp } = event.payload;
+    case 'source.queue_ready': {
+      const { sources, totalSources, timestamp } = event.payload;
+      const merged = mergeSources(state.research.sources, sources);
+
+      return withDerivedOrb({
+        ...state,
+        research: {
+          ...state.research,
+          state: 'awaiting_review',
+          totalSources: Math.max(totalSources, merged.length),
+          processedSources: countProcessedSources(merged),
+          sources: merged,
+          actionError: null,
+          currentStep: `Queue ready (${merged.length} sources)`,
+          updatedAt: timestamp,
+        },
+      });
+    }
+
+    case 'source.active_changed': {
+      const { sourceId, title, index, total, status, error, timestamp } = event.payload;
       const sources = state.research.sources.map((s) =>
-        s.id === sourceId ? { ...s, status: 'processing' as const } : s,
+        s.id === sourceId ? { ...s, status, error: error ?? s.error } : s,
       );
 
       return withDerivedOrb({
         ...state,
         research: {
           ...state.research,
-          state: 'source_processing',
+          state: status === 'failed' ? state.research.state : 'reviewing',
           activeSourceId: sourceId,
           totalSources: Math.max(total, sources.length),
+          processedSources: countProcessedSources(sources),
           sources,
-          currentStep: `Reading source ${index} of ${total}: ${title}`,
+          actionError: error ?? null,
+          currentStep: `Reviewing ${index} of ${total}: ${title}`,
           updatedAt: timestamp,
         },
       });
     }
 
-    case 'source.completed': {
-      const { sourceId, status, snippet, timestamp } = event.payload;
-      const sources = state.research.sources.map((s) =>
-        s.id === sourceId ? { ...s, status, snippet: snippet ?? s.snippet } : s,
-      );
-      const processedSources = sources.filter(
-        (s) => s.status === 'completed' || s.status === 'failed' || s.status === 'skipped',
-      ).length;
+    case 'highlight.saved': {
+      const { highlight, timestamp } = event.payload;
+      const highlights = dedupeById([...state.research.highlights, highlight]);
 
       return withDerivedOrb({
         ...state,
         research: {
           ...state.research,
-          state: 'source_processing',
+          highlights,
+          actionError: null,
+          updatedAt: timestamp,
+        },
+      });
+    }
+
+    case 'note.saved': {
+      const { note, timestamp } = event.payload;
+      const notes = dedupeById([...state.research.notes, note]);
+
+      return withDerivedOrb({
+        ...state,
+        research: {
+          ...state.research,
+          notes,
+          actionError: null,
+          updatedAt: timestamp,
+        },
+      });
+    }
+
+    case 'source.reviewed': {
+      const { sourceId, timestamp } = event.payload;
+      const sources = state.research.sources.map((s) =>
+        s.id === sourceId ? { ...s, status: 'reviewed' as const } : s,
+      );
+
+      return withDerivedOrb({
+        ...state,
+        research: {
+          ...state.research,
+          sources,
+          processedSources: countProcessedSources(sources),
           activeSourceId:
             state.research.activeSourceId === sourceId ? null : state.research.activeSourceId,
-          processedSources,
-          sources,
+          actionError: null,
           updatedAt: timestamp,
         },
       });
     }
 
-    case 'synthesis.progress': {
-      const { progress, step, findings, timestamp } = event.payload;
+    case 'source.skipped': {
+      const { sourceId, timestamp } = event.payload;
+      const sources = state.research.sources.map((s) =>
+        s.id === sourceId ? { ...s, status: 'skipped' as const } : s,
+      );
+
       return withDerivedOrb({
         ...state,
         research: {
           ...state.research,
-          state: 'synthesis_running',
-          synthesisProgress: Math.max(0, Math.min(100, progress)),
-          currentStep: step,
-          findings: findings ?? state.research.findings,
+          sources,
+          processedSources: countProcessedSources(sources),
+          activeSourceId:
+            state.research.activeSourceId === sourceId ? null : state.research.activeSourceId,
+          actionError: null,
+          updatedAt: timestamp,
+        },
+      });
+    }
+
+    case 'source.failed': {
+      const { sourceId, error, timestamp } = event.payload;
+      const sources = state.research.sources.map((s) =>
+        s.id === sourceId ? { ...s, status: 'failed' as const, error } : s,
+      );
+
+      return withDerivedOrb({
+        ...state,
+        research: {
+          ...state.research,
+          sources,
+          processedSources: countProcessedSources(sources),
+          actionError: error,
           updatedAt: timestamp,
         },
       });
     }
 
     case 'gatekeeper.validation': {
-      const { status, notes, timestamp } = event.payload;
+      const { status, passed, notes, issues, timestamp } = event.payload;
       return withDerivedOrb({
         ...state,
         research: {
           ...state.research,
-          state: 'validation_running',
           validationStatus: status,
+          validationPassed: passed,
           validationNotes: notes,
+          validationIssues: issues,
           currentStep: notes || `Gatekeeper validation: ${status}`,
           updatedAt: timestamp,
         },
@@ -582,22 +839,42 @@ function reduceBackendEvent(state: DiceAppState, event: BackendEvent): DiceAppSt
     }
 
     case 'research.completed': {
-      const { finalAnswer, findings, citations, timestamp } = event.payload;
+      const {
+        query,
+        sources,
+        highlights,
+        notes,
+        citations,
+        validationStatus,
+        validationNotes,
+        passed,
+        timestamp,
+      } = event.payload;
+      const dedupedSources = dedupeById(sources).sort((a, b) => a.order - b.order);
+
       return withDerivedOrb({
         ...state,
         research: {
           ...state.research,
           state: 'completed',
+          query: query || state.research.query,
           activeSourceId: null,
-          synthesisProgress: 100,
-          validationStatus:
-            state.research.validationStatus === 'pending'
-              ? 'passed'
-              : state.research.validationStatus,
-          finalAnswer,
-          findings,
-          citations,
-          currentStep: 'Completed',
+          sources: dedupedSources.length > 0 ? dedupedSources : state.research.sources,
+          totalSources:
+            dedupedSources.length > 0 ? dedupedSources.length : state.research.totalSources,
+          processedSources:
+            dedupedSources.length > 0
+              ? countProcessedSources(dedupedSources)
+              : state.research.processedSources,
+          highlights: dedupeById(highlights),
+          notes: dedupeById(notes),
+          citations: dedupeById(citations),
+          validationStatus,
+          validationNotes,
+          validationPassed: passed,
+          synthesisDisabled: true,
+          actionError: null,
+          currentStep: 'All sources reviewed',
           updatedAt: timestamp,
         },
       });
@@ -618,32 +895,15 @@ function reduceBackendEvent(state: DiceAppState, event: BackendEvent): DiceAppSt
       });
     }
 
-    case 'research.stopped': {
+    case 'research.cancelled': {
       const { reason, timestamp } = event.payload;
       return withDerivedOrb({
         ...state,
         research: {
           ...state.research,
-          state: 'interrupted',
+          state: 'cancelled',
           activeSourceId: null,
-          currentStep: reason ? `Stopped: ${reason}` : 'Stopped by user',
-          updatedAt: timestamp,
-        },
-      });
-    }
-
-    case 'research.resumed': {
-      const { resumedState, timestamp } = event.payload;
-      const nextState: ResearchState =
-        resumedState && resumedState !== 'idle' && resumedState !== 'interrupted'
-          ? resumedState
-          : 'research_running';
-      return withDerivedOrb({
-        ...state,
-        research: {
-          ...state.research,
-          state: nextState,
-          currentStep: 'Resumed',
+          currentStep: reason ? `Cancelled: ${reason}` : 'Cancelled by user',
           updatedAt: timestamp,
         },
       });
@@ -680,7 +940,8 @@ export function reduceDiceState(state: DiceAppState, action: DiceAction): DiceAp
       return withDerivedOrb({
         ...state,
         connectionStatus: action.status,
-        connectionError: action.error ?? (action.status === 'connected' ? null : state.connectionError),
+        connectionError:
+          action.error ?? (action.status === 'connected' ? null : state.connectionError),
       });
 
     case 'SET_SHORTCUT_STATUS':
@@ -700,13 +961,22 @@ export function reduceDiceState(state: DiceAppState, action: DiceAction): DiceAp
           ...createInitialResearchState(),
           requestId: action.requestId,
           query: action.query,
-          state: 'request_submitted',
+          state: 'discovering',
           currentStep: 'Submitting request...',
           startedAt: timestamp,
           updatedAt: timestamp,
         },
       });
     }
+
+    case 'CLEAR_ACTION_ERROR':
+      return {
+        ...state,
+        research: {
+          ...state.research,
+          actionError: null,
+        },
+      };
 
     case 'BACKEND_EVENT':
       return reduceBackendEvent(state, action.event);

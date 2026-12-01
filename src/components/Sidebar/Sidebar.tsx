@@ -1,11 +1,16 @@
-import { useState, type MouseEvent } from 'react';
+import { useState, type FormEvent, type MouseEvent } from 'react';
 import { useOrbState } from '../../hooks/useOrbState';
 import { useSidebar } from '../../hooks/useSidebar';
 import { isTauriRuntime } from '../../services/desktop';
-import type { ConnectionStatus, ResearchProgressState, ResearchState } from '../../types/dice';
-import { AgentActivity } from '../AgentActivity/AgentActivity';
+import {
+  ACTIVE_RESEARCH_STATES,
+  type ConnectionStatus,
+  type ResearchState,
+  type SourceStatus,
+} from '../../types/dice';
 import { ResearchInput } from '../ResearchInput/ResearchInput';
 import { ResearchProgress } from '../ResearchProgress/ResearchProgress';
+import { formatResearchMarkdown } from './exportMarkdown';
 import './Sidebar.css';
 
 const CONNECTION_LABELS: Record<ConnectionStatus, string> = {
@@ -18,53 +23,21 @@ const CONNECTION_LABELS: Record<ConnectionStatus, string> = {
 
 const RESEARCH_STATE_LABELS: Record<ResearchState, string> = {
   idle: 'Idle',
-  request_submitted: 'Submitted',
-  research_running: 'Running',
-  source_processing: 'Reading',
-  synthesis_running: 'Synthesizing',
-  validation_running: 'Validating',
+  discovering: 'Discovering',
+  awaiting_review: 'Ready to Review',
+  reviewing: 'Reviewing',
   completed: 'Completed',
   failed: 'Failed',
-  interrupted: 'Stopped',
+  cancelled: 'Cancelled',
 };
 
-const ACTIVE_RESEARCH_STATES = new Set<ResearchState>([
-  'request_submitted',
-  'research_running',
-  'source_processing',
-  'synthesis_running',
-  'validation_running',
-]);
-
-function formatResearchMarkdown(research: ResearchProgressState): string {
-  const lines: string[] = [];
-  lines.push(`# DICE Research${research.query ? `: ${research.query}` : ''}`);
-  lines.push('');
-
-  if (research.finalAnswer) {
-    lines.push('## Summary');
-    lines.push(research.finalAnswer);
-    lines.push('');
-  }
-
-  if (research.findings.length > 0) {
-    lines.push('## Findings');
-    for (const finding of research.findings) {
-      lines.push(`- **${finding.title}**: ${finding.summary}`);
-    }
-    lines.push('');
-  }
-
-  if (research.citations.length > 0) {
-    lines.push('## Citations');
-    for (const citation of research.citations) {
-      lines.push(`- [${citation.title}](${citation.url})`);
-    }
-    lines.push('');
-  }
-
-  return lines.join('\n').trim();
-}
+const SOURCE_STATUS_LABELS: Record<SourceStatus, string> = {
+  queued: 'Queued',
+  reviewing: 'Currently Reviewing',
+  reviewed: 'Reviewed',
+  skipped: 'Skipped',
+  failed: 'Failed',
+};
 
 export function Sidebar() {
   const {
@@ -72,12 +45,19 @@ export function Sidebar() {
     listening,
     toggleListening,
     submitResearch,
+    saveHighlight,
+    addNote,
+    nextSource,
+    skipSource,
     stopResearch,
+    clearActionError,
   } = useOrbState({ role: 'sidebar' });
   const { isVisible, hide } = useSidebar();
   const [copied, setCopied] = useState(false);
+  const [noteText, setNoteText] = useState('');
+  const [linkedHighlightId, setLinkedHighlightId] = useState('');
 
-  const { connectionStatus, connectionError, shortcutStatus, agents, research } = state;
+  const { connectionStatus, connectionError, shortcutStatus, research } = state;
   const connectionBadgeLabel =
     connectionStatus === 'error' || (connectionStatus !== 'connected' && Boolean(connectionError))
       ? 'Unavailable'
@@ -86,11 +66,20 @@ export function Sidebar() {
     connectionStatus === 'error' || (connectionStatus !== 'connected' && Boolean(connectionError))
       ? 'error'
       : connectionStatus;
+
   const isBusy = ACTIVE_RESEARCH_STATES.has(research.state);
-  const canStop = isBusy && connectionStatus === 'connected';
+  const isConnected = connectionStatus === 'connected';
+  const canStop = isBusy && isConnected;
+  const activeSource =
+    research.sources.find((s) => s.id === research.activeSourceId) ?? null;
+  const canReviewActions =
+    isConnected &&
+    (research.state === 'awaiting_review' || research.state === 'reviewing');
+
   const hasResults =
-    Boolean(research.finalAnswer) ||
-    research.findings.length > 0 ||
+    research.sources.length > 0 ||
+    research.highlights.length > 0 ||
+    research.notes.length > 0 ||
     research.citations.length > 0;
 
   // Outside Tauri (browser preview), keep card visible since native window visibility events don't fire.
@@ -98,6 +87,18 @@ export function Sidebar() {
 
   const handleContextMenu = (event: MouseEvent<HTMLDivElement>) => {
     event.preventDefault();
+  };
+
+  const handleAddNote = (event: FormEvent) => {
+    event.preventDefault();
+    if (!activeSource) return;
+    const trimmed = noteText.trim();
+    if (!trimmed) return;
+    const sent = addNote(activeSource.id, trimmed, linkedHighlightId || undefined);
+    if (sent) {
+      setNoteText('');
+      setLinkedHighlightId('');
+    }
   };
 
   const handleCopyResults = async () => {
@@ -129,6 +130,21 @@ export function Sidebar() {
     link.remove();
     URL.revokeObjectURL(url);
   };
+
+  const validationBadgeLabel =
+    research.validationStatus === 'passed'
+      ? 'Evidence Validation: Passed'
+      : research.validationStatus === 'failed'
+        ? 'Evidence Validation: Failed'
+        : research.validationStatus === 'flagged'
+          ? 'Evidence Validation: Flagged'
+          : research.validationStatus === 'running'
+            ? 'Evidence Validation: Running'
+            : 'Evidence Validation: Pending';
+
+  const sourceHighlights = activeSource
+    ? research.highlights.filter((h) => h.sourceId === activeSource.id)
+    : [];
 
   return (
     <div className="dice-sidebar-stage" onContextMenu={handleContextMenu}>
@@ -192,10 +208,10 @@ export function Sidebar() {
           </span>
         </section>
 
-        {/* 4. Active task */}
+        {/* 4. Active query & V1 status badges */}
         <section className="dice-section" aria-label="Active task">
           <div className="dice-section-header">
-            <span className="dice-section-title">Active Task</span>
+            <span className="dice-section-title">Active Research</span>
             <span className={`dice-state-pill dice-state-pill--${research.state}`}>
               {RESEARCH_STATE_LABELS[research.state]}
             </span>
@@ -206,106 +222,288 @@ export function Sidebar() {
           >
             {research.query || 'No active research task'}
           </p>
+          <div className="dice-policy-badges">
+            <span className="dice-policy-badge dice-policy-badge--neutral">
+              AI Synthesis: Disabled for V1
+            </span>
+            <span
+              className={`dice-policy-badge dice-policy-badge--${research.validationStatus}`}
+              title={research.validationNotes || undefined}
+            >
+              {validationBadgeLabel}
+            </span>
+          </div>
         </section>
 
-        {/* 5. Agent activity */}
-        <AgentActivity agents={agents} />
-
-        {/* 6. Research progress */}
+        {/* 5. Progress & live counts */}
         <ResearchProgress research={research} />
 
-        {/* 7. Findings (only internally scrollable region) */}
-        <section className="dice-findings-section" aria-label="Findings and citations">
-          <div className="dice-section-header">
-            <span className="dice-section-title">Findings</span>
-            {hasResults && (
-              <span className="dice-findings-count">
-                {research.findings.length}
+        {/* 6. Scrollable review workspace (Source Queue + Active Source + Evidence & Notes) */}
+        <div className="dice-workspace-scroll">
+          {research.errorMessage && (
+            <div className="dice-finding-error" role="alert">
+              {research.errorMessage}
+            </div>
+          )}
+
+          {research.state === 'completed' && (
+            <div className="dice-completion-banner" role="status">
+              <span className="dice-completion-title">All sources reviewed</span>
+              <span className="dice-completion-summary">
+                {research.sources.filter((s) => s.status === 'reviewed').length} reviewed ·{' '}
+                {research.sources.filter((s) => s.status === 'skipped').length} skipped ·{' '}
+                {research.sources.filter((s) => s.status === 'failed').length} failed ·{' '}
+                {research.highlights.length} highlights · {research.notes.length} notes
               </span>
-            )}
-          </div>
-          <div className="dice-findings-scroll">
-            {research.errorMessage && (
-              <div className="dice-finding-error" role="alert">
-                {research.errorMessage}
-              </div>
-            )}
-
-            {research.validationStatus !== 'pending' && (
-              <div
-                className={`dice-validation-banner dice-validation-banner--${research.validationStatus}`}
-                role={
-                  research.validationStatus === 'flagged' || research.validationStatus === 'failed'
-                    ? 'status'
-                    : undefined
-                }
-              >
-                <span className="dice-validation-status">
-                  Gatekeeper: {research.validationStatus}
-                </span>
-                {research.validationNotes && (
-                  <span className="dice-validation-notes">{research.validationNotes}</span>
-                )}
-              </div>
-            )}
-
-            {research.finalAnswer && (
-              <div className="dice-final-answer">{research.finalAnswer}</div>
-            )}
-
-            {research.findings.length > 0 && (
-              <ul className="dice-findings-list">
-                {research.findings.map((finding) => (
-                  <li key={finding.id} className="dice-finding-item">
-                    <div className="dice-finding-title">{finding.title}</div>
-                    <div className="dice-finding-summary">{finding.summary}</div>
-                  </li>
-                ))}
-              </ul>
-            )}
-
-            {research.citations.length > 0 && (
-              <div className="dice-citations-block">
-                <span className="dice-citations-label">Citations</span>
-                <ul className="dice-citations-list">
-                  {research.citations.map((citation) => (
-                    <li key={citation.id} className="dice-citation-item">
-                      <div className="dice-citation-row">
+              {research.validationNotes && (
+                <span className="dice-completion-notes">{research.validationNotes}</span>
+              )}
+              {research.sources.length > 0 && (
+                <ul className="dice-completion-sources">
+                  {research.sources.map((src) => {
+                    const hlCount = research.highlights.filter((h) => h.sourceId === src.id).length;
+                    const noteCount = research.notes.filter((n) => n.sourceId === src.id).length;
+                    return (
+                      <li key={src.id} className="dice-completion-source-row">
                         <a
-                          href={citation.url}
+                          href={src.url}
                           target="_blank"
                           rel="noreferrer"
-                          className="dice-citation-link"
-                          title={citation.url}
+                          className="dice-completion-source-link"
+                          title={src.url}
                         >
-                          {citation.title}
+                          {src.order + 1}. {src.title || src.domain || src.url}
                         </a>
-                        {citation.domain && (
-                          <span className="dice-citation-domain">{citation.domain}</span>
-                        )}
-                      </div>
-                      {citation.quote && (
-                        <blockquote className="dice-citation-quote">
-                          {citation.quote}
-                        </blockquote>
-                      )}
+                        <span className="dice-completion-source-counts">
+                          {SOURCE_STATUS_LABELS[src.status]} · {hlCount}q / {noteCount}n
+                        </span>
+                      </li>
+                    );
+                  })}
+                </ul>
+              )}
+            </div>
+          )}
+
+          {/* Source Queue (always visible during discovery and review) */}
+          {(research.state === 'discovering' || research.sources.length > 0) && (
+            <section className="dice-subcard" aria-label="Source queue">
+              <div className="dice-section-header">
+                <span className="dice-section-title">Source Queue</span>
+                <span className="dice-findings-count">
+                  {research.sources.length} / 6
+                </span>
+              </div>
+              {research.sources.length === 0 ? (
+                <p className="dice-active-source-hint">
+                  Discovering candidate sources...
+                </p>
+              ) : (
+                <ul className="dice-queue-list">
+                  {research.sources.slice(0, 6).map((source) => {
+                    const isActive = source.id === research.activeSourceId;
+                    return (
+                      <li
+                        key={source.id}
+                        className={`dice-queue-item${isActive ? ' dice-queue-item--active' : ''}`}
+                      >
+                        <span className="dice-queue-num">{source.order + 1}</span>
+                        <div className="dice-queue-meta">
+                          <span className="dice-queue-title" title={source.title}>
+                            {source.title || source.url}
+                          </span>
+                          <span className="dice-queue-domain">
+                            {source.domain || source.url}
+                          </span>
+                        </div>
+                        <span className={`dice-source-status dice-source-status--${source.status}`}>
+                          {SOURCE_STATUS_LABELS[source.status]}
+                        </span>
+                      </li>
+                    );
+                  })}
+                </ul>
+              )}
+            </section>
+          )}
+
+          {/* Active Source panel + 3 primary actions + Notes input */}
+          {(activeSource || research.state === 'awaiting_review' || research.state === 'reviewing') && (
+            <section className="dice-subcard dice-active-source" aria-label="Active source review">
+              <div className="dice-section-header">
+                <span className="dice-section-title">Active Source</span>
+                {activeSource && (
+                  <span className={`dice-source-status dice-source-status--${activeSource.status}`}>
+                    {SOURCE_STATUS_LABELS[activeSource.status]}
+                  </span>
+                )}
+              </div>
+
+              {activeSource ? (
+                <div className="dice-active-source-info">
+                  <div className="dice-active-source-title" title={activeSource.title}>
+                    {activeSource.title || activeSource.url}
+                  </div>
+                  <div className="dice-active-source-url" title={activeSource.url}>
+                    {activeSource.domain || activeSource.url}
+                  </div>
+                  {activeSource.error && (
+                    <div className="dice-inline-feedback" role="alert">
+                      {activeSource.error}
+                    </div>
+                  )}
+                </div>
+              ) : (
+                <p className="dice-active-source-hint">
+                  Click Next Source to open the next candidate in the browser.
+                </p>
+              )}
+
+              {research.actionError && (
+                <div className="dice-inline-feedback" role="alert">
+                  <span>{research.actionError}</span>
+                  <button
+                    type="button"
+                    className="dice-inline-dismiss"
+                    onClick={clearActionError}
+                    aria-label="Dismiss error"
+                  >
+                    ×
+                  </button>
+                </div>
+              )}
+
+              <div className="dice-review-actions">
+                <button
+                  type="button"
+                  className="dice-review-btn dice-review-btn--primary"
+                  disabled={!canReviewActions || !activeSource}
+                  onClick={() => saveHighlight(activeSource?.id)}
+                >
+                  Save Highlight
+                </button>
+                <button
+                  type="button"
+                  className="dice-review-btn"
+                  disabled={!canReviewActions}
+                  onClick={() => nextSource()}
+                >
+                  Next Source
+                </button>
+                <button
+                  type="button"
+                  className="dice-review-btn"
+                  disabled={!canReviewActions || !activeSource}
+                  onClick={() => skipSource()}
+                >
+                  Skip Source
+                </button>
+              </div>
+
+              {activeSource && (
+                <form className="dice-note-form" onSubmit={handleAddNote}>
+                  <input
+                    type="text"
+                    className="dice-note-input"
+                    value={noteText}
+                    onChange={(e) => setNoteText(e.target.value)}
+                    placeholder="Add personal note for this source..."
+                    aria-label="Personal note"
+                    disabled={!canReviewActions}
+                  />
+                  {sourceHighlights.length > 0 && (
+                    <select
+                      className="dice-note-select"
+                      value={linkedHighlightId}
+                      onChange={(e) => setLinkedHighlightId(e.target.value)}
+                      aria-label="Link note to saved highlight"
+                      disabled={!canReviewActions}
+                    >
+                      <option value="">No linked highlight</option>
+                      {sourceHighlights.map((h, idx) => (
+                        <option key={h.id} value={h.id}>
+                          Quote #{idx + 1}: {h.passage.slice(0, 36)}
+                          {h.passage.length > 36 ? '...' : ''}
+                        </option>
+                      ))}
+                    </select>
+                  )}
+                  <button
+                    type="submit"
+                    className="dice-note-submit"
+                    disabled={!canReviewActions || !noteText.trim()}
+                  >
+                    Add Note
+                  </button>
+                </form>
+              )}
+            </section>
+          )}
+
+          {/* Saved Evidence (Verbatim Highlights) & Personal Notes (strictly separated) */}
+          <section className="dice-subcard" aria-label="Saved evidence and notes">
+            <div className="dice-section-header">
+              <span className="dice-section-title">Saved Evidence &amp; Notes</span>
+              <span className="dice-findings-count">
+                {research.highlights.length} quotes · {research.notes.length} notes
+              </span>
+            </div>
+
+            {research.highlights.length > 0 && (
+              <div className="dice-evidence-group">
+                <span className="dice-evidence-label">Verbatim Highlights</span>
+                <ul className="dice-evidence-list">
+                  {research.highlights.map((h) => (
+                    <li key={h.id} className="dice-highlight-item">
+                      <blockquote className="dice-highlight-quote">
+                        “{h.passage}”
+                      </blockquote>
+                      <a
+                        href={h.sourceUrl}
+                        target="_blank"
+                        rel="noreferrer"
+                        className="dice-evidence-source"
+                        title={h.sourceUrl}
+                      >
+                        {h.sourceTitle || h.sourceUrl}
+                      </a>
                     </li>
                   ))}
                 </ul>
               </div>
             )}
 
-            {!hasResults && !research.errorMessage && (
-              <div className="dice-findings-empty">
-                {isBusy
-                  ? research.currentStep || 'Gathering findings...'
-                  : 'No findings yet. Ask a question to begin.'}
+            {research.notes.length > 0 && (
+              <div className="dice-evidence-group">
+                <span className="dice-evidence-label">Personal Notes (Not Quotes)</span>
+                <ul className="dice-evidence-list">
+                  {research.notes.map((n) => {
+                    const src = research.sources.find((s) => s.id === n.sourceId);
+                    return (
+                      <li key={n.id} className="dice-note-item">
+                        <div className="dice-note-item-text">{n.text}</div>
+                        <div className="dice-note-item-meta">
+                          <span>{src ? src.title || src.url : n.sourceId}</span>
+                          {n.highlightId && <span className="dice-note-linked">Linked to quote</span>}
+                        </div>
+                      </li>
+                    );
+                  })}
+                </ul>
               </div>
             )}
-          </div>
-        </section>
 
-        {/* 8. Actions */}
+            {research.highlights.length === 0 && research.notes.length === 0 && (
+              <div className="dice-findings-empty">
+                {isBusy
+                  ? 'Select text in the browser and click Save Highlight, or add a personal note.'
+                  : 'No highlights or notes yet. Ask a question to begin.'}
+              </div>
+            )}
+          </section>
+        </div>
+
+        {/* 7. Actions */}
         <footer className="dice-actions-footer" aria-label="Research actions">
           <button
             type="button"
@@ -321,7 +519,7 @@ export function Sidebar() {
             disabled={!hasResults}
             onClick={() => void handleCopyResults()}
           >
-            {copied ? 'Copied' : 'Copy results'}
+            {copied ? 'Copied' : 'Copy'}
           </button>
           <button
             type="button"

@@ -6,10 +6,15 @@ import logging
 
 from fastapi import APIRouter, WebSocket, WebSocketDisconnect
 from pydantic import ValidationError
+from starlette.websockets import WebSocketDisconnected
 
 from app.models.events import (
+    AddNoteCommand,
+    NextSourceCommand,
     PingCommand,
-    ResumeResearchCommand,
+    RequestStateCommand,
+    SaveHighlightCommand,
+    SkipSourceCommand,
     StopResearchCommand,
     SubmitResearchCommand,
     make_error,
@@ -54,6 +59,30 @@ async def research_websocket(websocket: WebSocket) -> None:
                 )
                 if err is not None:
                     await job_manager.send_to_socket(websocket, err)
+            elif isinstance(command, SaveHighlightCommand):
+                err = await job_manager.save_highlight(
+                    command.payload.requestId,
+                    source_id=command.payload.sourceId,
+                )
+                if err is not None:
+                    await job_manager.send_to_socket(websocket, err)
+            elif isinstance(command, AddNoteCommand):
+                err = await job_manager.add_note(
+                    command.payload.requestId,
+                    source_id=command.payload.sourceId,
+                    text=command.payload.text,
+                    highlight_id=command.payload.highlightId,
+                )
+                if err is not None:
+                    await job_manager.send_to_socket(websocket, err)
+            elif isinstance(command, NextSourceCommand):
+                err = await job_manager.next_source(command.payload.requestId)
+                if err is not None:
+                    await job_manager.send_to_socket(websocket, err)
+            elif isinstance(command, SkipSourceCommand):
+                err = await job_manager.skip_source(command.payload.requestId)
+                if err is not None:
+                    await job_manager.send_to_socket(websocket, err)
             elif isinstance(command, StopResearchCommand):
                 stopped = await job_manager.stop_job(command.payload.requestId)
                 if not stopped:
@@ -66,11 +95,11 @@ async def research_websocket(websocket: WebSocket) -> None:
                             command="stop_research",
                         ),
                     )
-            elif isinstance(command, ResumeResearchCommand):
-                err = job_manager.resume_job(command.payload.requestId)
-                await job_manager.send_to_socket(websocket, err)
+            elif isinstance(command, RequestStateCommand):
+                snapshot = job_manager.get_state_snapshot(command.payload.requestId)
+                await job_manager.send_to_socket(websocket, snapshot)
 
-    except WebSocketDisconnect:
+    except (WebSocketDisconnect, WebSocketDisconnected):
         job_manager.disconnect(websocket)
     except Exception:
         logger.exception("Unexpected error in WebSocket connection")

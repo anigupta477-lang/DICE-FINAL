@@ -1,4 +1,4 @@
-"""WebSocket wire-protocol models and event builders matching src/types/dice.ts."""
+"""WebSocket wire-protocol models and event builders for HITL research."""
 
 from __future__ import annotations
 
@@ -7,21 +7,25 @@ from typing import Annotated, Any, Literal, Union
 
 from pydantic import BaseModel, Field, TypeAdapter, field_validator
 
-from app.models.research import CitationItem, DiscoveredSource, FindingItem
+from app.models.research import (
+    CitationItem,
+    HighlightItem,
+    NoteItem,
+    SourceItem,
+    SourceStatus,
+)
 
 AgentId = Literal["scout_swarm", "synthesis", "gatekeeper"]
 AgentStatus = Literal["idle", "running", "waiting", "completed", "error", "stopped"]
 ValidationStatus = Literal["pending", "running", "passed", "flagged", "failed"]
 ResearchState = Literal[
     "idle",
-    "request_submitted",
-    "research_running",
-    "source_processing",
-    "synthesis_running",
-    "validation_running",
+    "discovering",
+    "awaiting_review",
+    "reviewing",
     "completed",
     "failed",
-    "interrupted",
+    "cancelled",
 ]
 
 AGENT_LABELS: dict[AgentId, str] = {
@@ -34,6 +38,13 @@ AGENT_LABELS: dict[AgentId, str] = {
 def utc_now_iso() -> str:
     """Return current UTC timestamp formatted as ISO-8601 ending in Z."""
     return datetime.now(timezone.utc).isoformat().replace("+00:00", "Z")
+
+
+def _strip_non_empty(value: str, field_name: str = "value") -> str:
+    stripped = value.strip()
+    if not stripped:
+        raise ValueError(f"{field_name} must not be empty")
+    return stripped
 
 
 # ============================================================================
@@ -49,10 +60,7 @@ class SubmitResearchPayload(BaseModel):
     @field_validator("requestId", "query")
     @classmethod
     def _non_empty(cls, value: str) -> str:
-        stripped = value.strip()
-        if not stripped:
-            raise ValueError("must not be empty")
-        return stripped
+        return _strip_non_empty(value)
 
 
 class RequestIdPayload(BaseModel):
@@ -61,10 +69,63 @@ class RequestIdPayload(BaseModel):
     @field_validator("requestId")
     @classmethod
     def _non_empty(cls, value: str) -> str:
+        return _strip_non_empty(value, "requestId")
+
+
+class SaveHighlightPayload(BaseModel):
+    requestId: str
+    sourceId: str | None = None
+
+    @field_validator("requestId")
+    @classmethod
+    def _non_empty_req(cls, value: str) -> str:
+        return _strip_non_empty(value, "requestId")
+
+    @field_validator("sourceId")
+    @classmethod
+    def _clean_source_id(cls, value: str | None) -> str | None:
+        if value is None:
+            return None
         stripped = value.strip()
-        if not stripped:
-            raise ValueError("requestId must not be empty")
-        return stripped
+        return stripped or None
+
+
+class AddNotePayload(BaseModel):
+    requestId: str
+    sourceId: str
+    text: str
+    highlightId: str | None = None
+
+    @field_validator("requestId", "sourceId")
+    @classmethod
+    def _non_empty_ids(cls, value: str) -> str:
+        return _strip_non_empty(value)
+
+    @field_validator("text")
+    @classmethod
+    def _clean_text(cls, value: str) -> str:
+        # Allow whitespace check in handler too, or keep raw trimmed text
+        return value.strip()
+
+    @field_validator("highlightId")
+    @classmethod
+    def _clean_highlight_id(cls, value: str | None) -> str | None:
+        if value is None:
+            return None
+        stripped = value.strip()
+        return stripped or None
+
+
+class RequestStatePayload(BaseModel):
+    requestId: str | None = None
+
+    @field_validator("requestId")
+    @classmethod
+    def _clean_req_id(cls, value: str | None) -> str | None:
+        if value is None:
+            return None
+        stripped = value.strip()
+        return stripped or None
 
 
 class PingPayload(BaseModel):
@@ -76,14 +137,34 @@ class SubmitResearchCommand(BaseModel):
     payload: SubmitResearchPayload
 
 
+class SaveHighlightCommand(BaseModel):
+    type: Literal["save_highlight"]
+    payload: SaveHighlightPayload
+
+
+class AddNoteCommand(BaseModel):
+    type: Literal["add_note"]
+    payload: AddNotePayload
+
+
+class NextSourceCommand(BaseModel):
+    type: Literal["next_source"]
+    payload: RequestIdPayload
+
+
+class SkipSourceCommand(BaseModel):
+    type: Literal["skip_source"]
+    payload: RequestIdPayload
+
+
 class StopResearchCommand(BaseModel):
     type: Literal["stop_research"]
     payload: RequestIdPayload
 
 
-class ResumeResearchCommand(BaseModel):
-    type: Literal["resume_research"]
-    payload: RequestIdPayload
+class RequestStateCommand(BaseModel):
+    type: Literal["request_state"]
+    payload: RequestStatePayload = Field(default_factory=RequestStatePayload)
 
 
 class PingCommand(BaseModel):
@@ -94,8 +175,12 @@ class PingCommand(BaseModel):
 ClientCommand = Annotated[
     Union[
         SubmitResearchCommand,
+        SaveHighlightCommand,
+        AddNoteCommand,
+        NextSourceCommand,
+        SkipSourceCommand,
         StopResearchCommand,
-        ResumeResearchCommand,
+        RequestStateCommand,
         PingCommand,
     ],
     Field(discriminator="type"),
@@ -110,7 +195,7 @@ def parse_client_command(raw: str) -> ClientCommand:
 
 
 # ============================================================================
-# Outgoing Backend Events (exact camelCase contract with src/types/dice.ts)
+# Outgoing Backend Events (exact camelCase contract)
 # ============================================================================
 
 
@@ -129,140 +214,188 @@ def make_research_submitted(
     }
 
 
-def make_agent_status(
+def make_sources_discovered(
     request_id: str,
-    agent_id: AgentId,
-    status: AgentStatus,
-    detail: str | None = None,
-    label: str | None = None,
+    sources: list[SourceItem],
     timestamp: str | None = None,
 ) -> dict[str, Any]:
-    payload: dict[str, Any] = {
-        "requestId": request_id,
-        "agentId": agent_id,
-        "label": label or AGENT_LABELS[agent_id],
-        "status": status,
-        "timestamp": timestamp or utc_now_iso(),
-    }
-    if detail is not None:
-        payload["detail"] = detail
-    return {"type": "agent.status", "payload": payload}
-
-
-def make_source_discovered(
-    request_id: str,
-    sources: list[DiscoveredSource],
-    timestamp: str | None = None,
-) -> dict[str, Any]:
-    serialized = [
-        {
-            "id": s.id,
-            "url": s.url,
-            "title": s.title,
-            **({"domain": s.domain} if s.domain is not None else {}),
-        }
-        for s in sources
-    ]
     return {
-        "type": "source.discovered",
+        "type": "sources.discovered",
         "payload": {
             "requestId": request_id,
-            "sources": serialized,
+            "sources": [s.model_dump(exclude_none=True) for s in sources],
             "timestamp": timestamp or utc_now_iso(),
         },
     }
 
 
-def make_source_processing(
+def make_source_queue_ready(
+    request_id: str,
+    sources: list[SourceItem],
+    timestamp: str | None = None,
+) -> dict[str, Any]:
+    return {
+        "type": "source.queue_ready",
+        "payload": {
+            "requestId": request_id,
+            "sources": [s.model_dump(exclude_none=True) for s in sources],
+            "totalSources": len(sources),
+            "timestamp": timestamp or utc_now_iso(),
+        },
+    }
+
+
+def make_source_active_changed(
     request_id: str,
     source_id: str,
     url: str,
     title: str,
     index: int,
     total: int,
-    timestamp: str | None = None,
-) -> dict[str, Any]:
-    return {
-        "type": "source.processing",
-        "payload": {
-            "requestId": request_id,
-            "sourceId": source_id,
-            "url": url,
-            "title": title,
-            "index": index,
-            "total": total,
-            "timestamp": timestamp or utc_now_iso(),
-        },
-    }
-
-
-def make_source_completed(
-    request_id: str,
-    source_id: str,
-    status: Literal["completed", "failed", "skipped"],
-    snippet: str | None = None,
+    status: SourceStatus,
+    domain: str | None = None,
+    error: str | None = None,
     timestamp: str | None = None,
 ) -> dict[str, Any]:
     payload: dict[str, Any] = {
         "requestId": request_id,
         "sourceId": source_id,
+        "url": url,
+        "title": title,
+        "index": index,
+        "total": total,
         "status": status,
         "timestamp": timestamp or utc_now_iso(),
     }
-    if snippet is not None:
-        payload["snippet"] = snippet
-    return {"type": "source.completed", "payload": payload}
+    if domain is not None:
+        payload["domain"] = domain
+    if error is not None:
+        payload["error"] = error
+    return {"type": "source.active_changed", "payload": payload}
 
 
-def make_synthesis_progress(
+def make_highlight_saved(
     request_id: str,
-    progress: int,
-    step: str,
-    findings: list[FindingItem] | None = None,
+    highlight: HighlightItem,
     timestamp: str | None = None,
 ) -> dict[str, Any]:
-    clamped = max(0, min(100, progress))
-    payload: dict[str, Any] = {
-        "requestId": request_id,
-        "progress": clamped,
-        "step": step,
-        "timestamp": timestamp or utc_now_iso(),
+    return {
+        "type": "highlight.saved",
+        "payload": {
+            "requestId": request_id,
+            "highlight": highlight.model_dump(exclude_none=True),
+            "timestamp": timestamp or utc_now_iso(),
+        },
     }
-    if findings is not None:
-        payload["findings"] = [f.model_dump(by_alias=True, exclude_none=True) for f in findings]
-    return {"type": "synthesis.progress", "payload": payload}
+
+
+def make_note_saved(
+    request_id: str,
+    note: NoteItem,
+    timestamp: str | None = None,
+) -> dict[str, Any]:
+    return {
+        "type": "note.saved",
+        "payload": {
+            "requestId": request_id,
+            "note": note.model_dump(exclude_none=True),
+            "timestamp": timestamp or utc_now_iso(),
+        },
+    }
+
+
+def make_source_reviewed(
+    request_id: str,
+    source_id: str,
+    timestamp: str | None = None,
+) -> dict[str, Any]:
+    return {
+        "type": "source.reviewed",
+        "payload": {
+            "requestId": request_id,
+            "sourceId": source_id,
+            "timestamp": timestamp or utc_now_iso(),
+        },
+    }
+
+
+def make_source_skipped(
+    request_id: str,
+    source_id: str,
+    timestamp: str | None = None,
+) -> dict[str, Any]:
+    return {
+        "type": "source.skipped",
+        "payload": {
+            "requestId": request_id,
+            "sourceId": source_id,
+            "timestamp": timestamp or utc_now_iso(),
+        },
+    }
+
+
+def make_source_failed(
+    request_id: str,
+    source_id: str,
+    error: str,
+    timestamp: str | None = None,
+) -> dict[str, Any]:
+    return {
+        "type": "source.failed",
+        "payload": {
+            "requestId": request_id,
+            "sourceId": source_id,
+            "error": error,
+            "timestamp": timestamp or utc_now_iso(),
+        },
+    }
 
 
 def make_gatekeeper_validation(
     request_id: str,
     status: ValidationStatus,
-    notes: str | None = None,
+    passed: bool,
+    notes: str,
+    issues: list[str] | None = None,
     timestamp: str | None = None,
 ) -> dict[str, Any]:
     payload: dict[str, Any] = {
         "requestId": request_id,
         "status": status,
+        "passed": passed,
+        "notes": notes,
         "timestamp": timestamp or utc_now_iso(),
     }
-    if notes is not None:
-        payload["notes"] = notes
+    if issues is not None:
+        payload["issues"] = issues
     return {"type": "gatekeeper.validation", "payload": payload}
 
 
 def make_research_completed(
     request_id: str,
-    final_answer: str,
-    findings: list[FindingItem],
+    query: str,
+    sources: list[SourceItem],
+    highlights: list[HighlightItem],
+    notes: list[NoteItem],
     citations: list[CitationItem],
+    validation_status: Literal["passed", "failed"],
+    validation_notes: str,
+    passed: bool,
     timestamp: str | None = None,
 ) -> dict[str, Any]:
     return {
         "type": "research.completed",
         "payload": {
             "requestId": request_id,
-            "finalAnswer": final_answer,
-            "findings": [f.model_dump(by_alias=True, exclude_none=True) for f in findings],
+            "query": query,
+            "sources": [s.model_dump(exclude_none=True) for s in sources],
+            "highlights": [h.model_dump(exclude_none=True) for h in highlights],
+            "notes": [n.model_dump(exclude_none=True) for n in notes],
             "citations": [c.model_dump(exclude_none=True) for c in citations],
+            "validationStatus": validation_status,
+            "validationNotes": validation_notes,
+            "passed": passed,
+            "synthesisDisabled": True,
             "timestamp": timestamp or utc_now_iso(),
         },
     }
@@ -283,7 +416,7 @@ def make_research_failed(
     }
 
 
-def make_research_stopped(
+def make_research_cancelled(
     request_id: str,
     reason: str | None = None,
     timestamp: str | None = None,
@@ -294,21 +427,64 @@ def make_research_stopped(
     }
     if reason is not None:
         payload["reason"] = reason
-    return {"type": "research.stopped", "payload": payload}
+    return {"type": "research.cancelled", "payload": payload}
 
 
-def make_research_resumed(
+def make_research_state(
+    *,
     request_id: str,
-    resumed_state: ResearchState | None = None,
+    state: ResearchState,
+    query: str,
+    sources: list[SourceItem],
+    active_source_id: str | None,
+    highlights: list[HighlightItem],
+    notes: list[NoteItem],
+    citations: list[CitationItem],
+    validation_status: ValidationStatus,
+    validation_notes: str | None = None,
+    passed: bool | None = None,
+    error: str | None = None,
     timestamp: str | None = None,
 ) -> dict[str, Any]:
     payload: dict[str, Any] = {
         "requestId": request_id,
+        "state": state,
+        "query": query,
+        "sources": [s.model_dump(exclude_none=True) for s in sources],
+        "activeSourceId": active_source_id,
+        "highlights": [h.model_dump(exclude_none=True) for h in highlights],
+        "notes": [n.model_dump(exclude_none=True) for n in notes],
+        "citations": [c.model_dump(exclude_none=True) for c in citations],
+        "validationStatus": validation_status,
+        "synthesisDisabled": True,
+        "error": error,
         "timestamp": timestamp or utc_now_iso(),
     }
-    if resumed_state is not None:
-        payload["resumedState"] = resumed_state
-    return {"type": "research.resumed", "payload": payload}
+    if validation_notes is not None:
+        payload["validationNotes"] = validation_notes
+    if passed is not None:
+        payload["passed"] = passed
+    return {"type": "research.state", "payload": payload}
+
+
+def make_agent_status(
+    request_id: str,
+    agent_id: AgentId,
+    status: AgentStatus,
+    detail: str | None = None,
+    label: str | None = None,
+    timestamp: str | None = None,
+) -> dict[str, Any]:
+    payload: dict[str, Any] = {
+        "requestId": request_id,
+        "agentId": agent_id,
+        "label": label or AGENT_LABELS[agent_id],
+        "status": status,
+        "timestamp": timestamp or utc_now_iso(),
+    }
+    if detail is not None:
+        payload["detail"] = detail
+    return {"type": "agent.status", "payload": payload}
 
 
 def make_pong(timestamp: str | None = None) -> dict[str, Any]:

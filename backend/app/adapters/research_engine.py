@@ -1,25 +1,13 @@
-"""Adapter wrapping Hemant's independent research engine plus a deterministic mock."""
+"""Adapter wrapping the independent research engine for HITL discovery and browser review."""
 
 from __future__ import annotations
 
 import asyncio
-import importlib
-import inspect
-from collections.abc import Awaitable, Callable
-from typing import Protocol
+from dataclasses import dataclass
+from typing import Any, Protocol
 
 from app.config import Settings
-from app.models.events import utc_now_iso
-from app.models.research import (
-    CitationMetadata,
-    DiscoveredSource,
-    EvidenceItem,
-    ProcessedSource,
-    ResearchEngineResult,
-    ResearchProgressEvent,
-)
-
-ProgressCallback = Callable[[ResearchProgressEvent], Awaitable[None] | None]
+from app.models.research import DiscoveredSource
 
 
 class ResearchEngineError(Exception):
@@ -30,104 +18,243 @@ class ResearchEngineUnavailableError(ResearchEngineError):
     """Raised when the configured research engine module cannot be loaded."""
 
 
-class ResearchEngineAdapter(Protocol):
-    """Interface consumed by ResearchCoordinator."""
+class EmptySelectionError(ResearchEngineError):
+    """Raised when the user clicks Save Highlight with no text selected."""
 
-    async def run(
+
+class SourceOpenError(ResearchEngineError):
+    """Raised when opening a single candidate source fails (non-fatal to session)."""
+
+
+class EngineCancelledError(ResearchEngineError):
+    """Raised when an engine operation is cancelled via cancel_event."""
+
+
+@dataclass(frozen=True, slots=True)
+class OpenedSourceResult:
+    """Normalized metadata returned after opening a source in the browser."""
+
+    requested_url: str
+    final_url: str
+    title: str | None = None
+    status_code: int | None = None
+
+
+@dataclass(frozen=True, slots=True)
+class CapturedSelectionResult:
+    """Normalized selection payload returned by browser capture_selection()."""
+
+    passage: str
+    start_offset: int | None = None
+    end_offset: int | None = None
+    heading_path: str | list[str] | None = None
+
+
+class InteractiveBrowserSession(Protocol):
+    """Protocol for single-page human-in-the-loop browser sessions."""
+
+    async def open_source(
+        self,
+        url: str,
+        *,
+        cancel_event: asyncio.Event | None = None,
+    ) -> OpenedSourceResult: ...
+
+    async def capture_selection(self) -> CapturedSelectionResult: ...
+
+    async def close(self) -> None: ...
+
+
+class ResearchEngineAdapter(Protocol):
+    """Interface consumed by ResearchCoordinator for HITL discovery & review."""
+
+    async def discover_sources(
         self,
         query: str,
         *,
-        request_id: str,
         max_sources: int = 6,
-        progress_callback: ProgressCallback | None = None,
         cancel_event: asyncio.Event | None = None,
-    ) -> ResearchEngineResult: ...
+    ) -> list[DiscoveredSource]: ...
+
+    async def open_browser_session(self) -> InteractiveBrowserSession: ...
 
 
-class HemantResearchEngineAdapter:
-    """Dynamically loads and invokes Hemant's `run_research` entrypoint."""
+def _extract_attr_or_key(obj: Any, key: str, default: Any = None) -> Any:
+    if isinstance(obj, dict):
+        return obj.get(key, default)
+    return getattr(obj, key, default)
 
-    def __init__(self, module_spec: str = "research:run_research") -> None:
-        self.module_spec = module_spec
 
-    def _resolve_callable(self):
-        if ":" not in self.module_spec:
-            raise ResearchEngineUnavailableError(
-                f"Invalid DICE_RESEARCH_ENGINE_MODULE '{self.module_spec}'; expected 'module:callable'"
-            )
-        module_name, attr_name = self.module_spec.split(":", 1)
+def _is_stage_error(exc: Exception, code: str) -> bool:
+    err_code = getattr(exc, "code", None)
+    if err_code == code:
+        return True
+    return code in str(exc)
+
+
+class _RealBrowserSessionWrapper:
+    """Wraps research.browser.ResearchBrowserSession into InteractiveBrowserSession."""
+
+    def __init__(self, inner: Any) -> None:
+        self._inner = inner
+
+    async def open_source(
+        self,
+        url: str,
+        *,
+        cancel_event: asyncio.Event | None = None,
+    ) -> OpenedSourceResult:
         try:
-            module = importlib.import_module(module_name)
+            raw = await self._inner.open_source(url, cancel_event=cancel_event)
+        except Exception as exc:
+            if _is_stage_error(exc, "CANCELLED"):
+                raise EngineCancelledError("Source navigation cancelled.") from exc
+            raise SourceOpenError(str(exc)) from exc
+
+        return OpenedSourceResult(
+            requested_url=_extract_attr_or_key(raw, "requested_url", url) or url,
+            final_url=_extract_attr_or_key(raw, "final_url", url) or url,
+            title=_extract_attr_or_key(raw, "title"),
+            status_code=_extract_attr_or_key(raw, "status_code"),
+        )
+
+    async def capture_selection(self) -> CapturedSelectionResult:
+        try:
+            raw = await self._inner.capture_selection()
+        except Exception as exc:
+            if _is_stage_error(exc, "EMPTY_SELECTION"):
+                raise EmptySelectionError(
+                    "No text is currently selected in the active browser page."
+                ) from exc
+            raise ResearchEngineError(str(exc)) from exc
+
+        passage = (
+            _extract_attr_or_key(raw, "passage")
+            or _extract_attr_or_key(raw, "text")
+            or ""
+        )
+        if not isinstance(passage, str) or not passage.strip():
+            raise EmptySelectionError(
+                "No text is currently selected in the active browser page."
+            )
+
+        return CapturedSelectionResult(
+            passage=passage,
+            start_offset=_extract_attr_or_key(raw, "start_offset"),
+            end_offset=_extract_attr_or_key(raw, "end_offset"),
+            heading_path=_extract_attr_or_key(raw, "heading_path"),
+        )
+
+    async def close(self) -> None:
+        await self._inner.close()
+
+
+class RealResearchEngineAdapter:
+    """Adapter invoking backend/research discovery + headed Playwright browser session."""
+
+    async def discover_sources(
+        self,
+        query: str,
+        *,
+        max_sources: int = 6,
+        cancel_event: asyncio.Event | None = None,
+    ) -> list[DiscoveredSource]:
+        try:
+            from research.config import ResearchConfig
+            from research.discovery import discover_sources as engine_discover_sources
         except ImportError as exc:
             raise ResearchEngineUnavailableError(
-                f"Research engine module '{module_name}' is not installed or importable: {exc}"
+                f"Research engine package is not importable: {exc}"
             ) from exc
 
-        fn = getattr(module, attr_name, None)
-        if fn is None or not callable(fn):
-            raise ResearchEngineUnavailableError(
-                f"Callable '{attr_name}' not found in '{module_name}'"
+        capped = max(1, min(6, max_sources))
+        config = ResearchConfig()
+        try:
+            return await engine_discover_sources(
+                query,
+                config,
+                max_sources=capped,
+                cancel_event=cancel_event,
             )
-        return fn
+        except Exception as exc:
+            if _is_stage_error(exc, "CANCELLED"):
+                raise EngineCancelledError("Discovery cancelled.") from exc
+            raise ResearchEngineError(str(exc)) from exc
 
-    async def run(
+    async def open_browser_session(self) -> InteractiveBrowserSession:
+        try:
+            from research.browser import ResearchBrowserSession
+            from research.config import ResearchConfig
+        except ImportError as exc:
+            raise ResearchEngineUnavailableError(
+                f"Research engine browser module is not importable: {exc}"
+            ) from exc
+
+        config = ResearchConfig(headless=False)
+        session = ResearchBrowserSession(config)
+        try:
+            await session.__aenter__()
+        except Exception as exc:
+            raise ResearchEngineError(f"Failed to launch browser session: {exc}") from exc
+        return _RealBrowserSessionWrapper(session)
+
+
+class MockInteractiveBrowserSession:
+    """Deterministic in-memory browser session for dev/testing without Playwright."""
+
+    def __init__(self, *, selection_text: str = "Mock selected passage.") -> None:
+        self.selection_text = selection_text
+        self.opened_urls: list[str] = []
+        self.closed = False
+
+    async def open_source(
         self,
-        query: str,
+        url: str,
         *,
-        request_id: str,
-        max_sources: int = 6,
-        progress_callback: ProgressCallback | None = None,
         cancel_event: asyncio.Event | None = None,
-    ) -> ResearchEngineResult:
-        fn = self._resolve_callable()
-        capped_sources = max(1, min(6, max_sources))
+    ) -> OpenedSourceResult:
+        if cancel_event is not None and cancel_event.is_set():
+            raise EngineCancelledError("Source navigation cancelled.")
+        self.opened_urls.append(url)
+        return OpenedSourceResult(
+            requested_url=url,
+            final_url=url,
+            title=f"Mock Page ({url})",
+            status_code=200,
+        )
 
-        kwargs: dict[str, object] = {
-            "max_sources": capped_sources,
-            "progress_callback": progress_callback,
-        }
-        sig = inspect.signature(fn)
-        if "request_id" in sig.parameters:
-            kwargs["request_id"] = request_id
-        if "cancel_event" in sig.parameters:
-            kwargs["cancel_event"] = cancel_event
+    async def capture_selection(self) -> CapturedSelectionResult:
+        if not self.selection_text or not self.selection_text.strip():
+            raise EmptySelectionError(
+                "No text is currently selected in the active browser page."
+            )
+        return CapturedSelectionResult(passage=self.selection_text)
 
-        raw_result = await fn(query, **kwargs)
-        if isinstance(raw_result, ResearchEngineResult):
-            return raw_result
-        if isinstance(raw_result, dict):
-            return ResearchEngineResult.model_validate(raw_result)
-        return ResearchEngineResult.model_validate(raw_result, from_attributes=True)
+    async def close(self) -> None:
+        self.closed = True
 
 
 class MockResearchEngineAdapter:
     """Deterministic async research engine stub for dev and integration tests."""
 
-    def __init__(self, step_delay_seconds: float = 0.01) -> None:
+    def __init__(self, step_delay_seconds: float = 0.0) -> None:
         self.step_delay_seconds = step_delay_seconds
 
-    async def _emit(
-        self,
-        callback: ProgressCallback | None,
-        event: ResearchProgressEvent,
-    ) -> None:
-        if callback is None:
-            return
-        res = callback(event)
-        if inspect.isawaitable(res):
-            await res
-
-    async def run(
+    async def discover_sources(
         self,
         query: str,
         *,
-        request_id: str,
         max_sources: int = 6,
-        progress_callback: ProgressCallback | None = None,
         cancel_event: asyncio.Event | None = None,
-    ) -> ResearchEngineResult:
+    ) -> list[DiscoveredSource]:
+        if cancel_event is not None and cancel_event.is_set():
+            raise EngineCancelledError("Discovery cancelled.")
+        if self.step_delay_seconds > 0:
+            await asyncio.sleep(self.step_delay_seconds)
+        if cancel_event is not None and cancel_event.is_set():
+            raise EngineCancelledError("Discovery cancelled.")
         capped = max(1, min(6, max_sources))
-        sources = [
+        return [
             DiscoveredSource(
                 id="src-1",
                 url="https://docs.example.org/overview",
@@ -142,137 +269,12 @@ class MockResearchEngineAdapter:
             ),
         ][:capped]
 
-        if cancel_event is not None and cancel_event.is_set():
-            return ResearchEngineResult(query=query, completion_status="cancelled")
-
-        await self._emit(
-            progress_callback,
-            ResearchProgressEvent(event_type="discovery_started", timestamp=utc_now_iso()),
-        )
-        await asyncio.sleep(self.step_delay_seconds)
-
-        if cancel_event is not None and cancel_event.is_set():
-            return ResearchEngineResult(query=query, completion_status="cancelled")
-
-        await self._emit(
-            progress_callback,
-            ResearchProgressEvent(
-                event_type="sources_discovered",
-                sources=sources,
-                total=len(sources),
-                timestamp=utc_now_iso(),
-            ),
-        )
-
-        processed: list[ProcessedSource] = []
-        evidence: list[EvidenceItem] = []
-        citations: list[CitationMetadata] = []
-        findings: list[str] = []
-
-        total = len(sources)
-        for idx, src in enumerate(sources, start=1):
-            if cancel_event is not None and cancel_event.is_set():
-                return ResearchEngineResult(
-                    query=query,
-                    sources_discovered=sources,
-                    sources_processed=processed,
-                    extracted_findings=findings,
-                    evidence_references=evidence,
-                    citation_metadata=citations,
-                    completion_status="cancelled",
-                )
-
-            await self._emit(
-                progress_callback,
-                ResearchProgressEvent(
-                    event_type="source_processing",
-                    source_id=src.id,
-                    url=src.url,
-                    title=src.title,
-                    domain=src.domain,
-                    index=idx,
-                    total=total,
-                    timestamp=utc_now_iso(),
-                ),
-            )
-            await asyncio.sleep(self.step_delay_seconds)
-
-            if cancel_event is not None and cancel_event.is_set():
-                return ResearchEngineResult(
-                    query=query,
-                    sources_discovered=sources,
-                    sources_processed=processed,
-                    extracted_findings=findings,
-                    evidence_references=evidence,
-                    citation_metadata=citations,
-                    completion_status="cancelled",
-                )
-
-            snippet = f"Extracted evidence for '{query}' from {src.title}."
-            processed.append(
-                ProcessedSource(
-                    id=src.id,
-                    url=src.url,
-                    title=src.title,
-                    domain=src.domain,
-                    status="completed",
-                    extracted_text=f"{snippet} Key details verified on {src.domain}.",
-                    snippet=snippet,
-                )
-            )
-            evidence.append(
-                EvidenceItem(
-                    id=f"ev-{idx}",
-                    source_id=src.id,
-                    excerpt=snippet,
-                    relevance_note="Direct match to query",
-                )
-            )
-            citations.append(
-                CitationMetadata(
-                    id=f"cit-{idx}",
-                    source_id=src.id,
-                    title=src.title,
-                    url=src.url,
-                    domain=src.domain,
-                    quote=snippet,
-                )
-            )
-            findings.append(snippet)
-
-            await self._emit(
-                progress_callback,
-                ResearchProgressEvent(
-                    event_type="source_completed",
-                    source_id=src.id,
-                    url=src.url,
-                    title=src.title,
-                    domain=src.domain,
-                    index=idx,
-                    total=total,
-                    snippet=snippet,
-                    timestamp=utc_now_iso(),
-                ),
-            )
-
-        await self._emit(
-            progress_callback,
-            ResearchProgressEvent(event_type="discovery_completed", timestamp=utc_now_iso()),
-        )
-
-        return ResearchEngineResult(
-            query=query,
-            sources_discovered=sources,
-            sources_processed=processed,
-            extracted_findings=findings,
-            evidence_references=evidence,
-            citation_metadata=citations,
-            completion_status="completed",
-        )
+    async def open_browser_session(self) -> InteractiveBrowserSession:
+        return MockInteractiveBrowserSession()
 
 
 def build_research_engine_adapter(settings: Settings) -> ResearchEngineAdapter:
-    """Instantiate either the real Hemant adapter or the mock stub."""
+    """Instantiate either the real research engine adapter or the mock stub."""
     if settings.dice_research_engine_mode == "mock":
         return MockResearchEngineAdapter()
-    return HemantResearchEngineAdapter(settings.dice_research_engine_module)
+    return RealResearchEngineAdapter()

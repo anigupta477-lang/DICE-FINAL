@@ -1,268 +1,262 @@
-"""End-to-end WebSocket lifecycle, concurrency, cancellation, and reconnect tests."""
+"""End-to-end WebSocket HITL lifecycle, commands, reconnect replay, and persistence tests."""
 
 from __future__ import annotations
 
 import asyncio
-import json
+from pathlib import Path
+from typing import Any
 
-import httpx
 import respx
 from fastapi.testclient import TestClient
 
-from app.adapters.research_engine import MockResearchEngineAdapter
+from app.adapters.research_engine import (
+    CapturedSelectionResult,
+    EmptySelectionError,
+    OpenedSourceResult,
+)
 from app.config import Settings
 from app.main import create_app
+from app.models.research import DiscoveredSource
 
 
-def _mock_ollama_chat(
-    *,
-    gatekeeper_status: str = "passed",
-    gatekeeper_notes: str = "All citations verified.",
-) -> respx.MockRouter:
-    synthesis_json = {
-        "final_answer": "Tauri v2 broadcasts events using AppHandle::emit.",
-        "findings": [
-            {
-                "id": "find-1",
-                "title": "Event Broadcast",
-                "summary": "AppHandle::emit sends events across windows.",
-                "confidence": 0.9,
-                "sourceIds": ["src-1", "src-2"],
-            }
-        ],
-        "citations": [
-            {
-                "id": "cit-1",
-                "title": "Overview",
-                "url": "https://docs.example.org/overview",
-                "domain": "docs.example.org",
-            }
-        ],
-        "contradictions": [],
-    }
-    gatekeeper_json = {
-        "status": gatekeeper_status,
-        "confidence": 0.9 if gatekeeper_status == "passed" else 0.5,
-        "issues": (
-            []
-            if gatekeeper_status == "passed"
-            else [{"severity": "medium" if gatekeeper_status == "flagged" else "high", "message": gatekeeper_notes, "affected_id": None}]
-        ),
-        "notes": gatekeeper_notes,
-    }
+class _FakeInteractiveBrowser:
+    def __init__(self) -> None:
+        self.opened_urls: list[str] = []
+        self.selections: list[str] = []
+        self.closed = False
 
-    router = respx.mock(assert_all_called=False)
-    router.post("http://127.0.0.1:11434/api/chat").mock(
-        side_effect=[
-            httpx.Response(200, json={"message": {"content": json.dumps(synthesis_json)}}),
-            httpx.Response(200, json={"message": {"content": json.dumps(gatekeeper_json)}}),
-        ]
-    )
-    return router
-
-
-def test_full_ws_research_lifecycle_happy_path(test_settings: Settings) -> None:
-    with _mock_ollama_chat(gatekeeper_status="passed"):
-        app = create_app(
-            settings=test_settings,
-            research_engine=MockResearchEngineAdapter(step_delay_seconds=0.0),
+    async def open_source(
+        self, url: str, *, cancel_event: asyncio.Event | None = None
+    ) -> OpenedSourceResult:
+        self.opened_urls.append(url)
+        return OpenedSourceResult(
+            requested_url=url,
+            final_url=url,
+            title=f"Page for {url}",
+            status_code=200,
         )
+
+    async def capture_selection(self) -> CapturedSelectionResult:
+        if not self.selections:
+            raise EmptySelectionError("No text selected.")
+        text = self.selections.pop(0)
+        if not text.strip():
+            raise EmptySelectionError("Empty selection.")
+        return CapturedSelectionResult(
+            passage=text,
+            start_offset=5,
+            end_offset=5 + len(text),
+            heading_path=["Section 1"],
+        )
+
+    async def close(self) -> None:
+        self.closed = True
+
+
+class _FakeResearchEngine:
+    def __init__(self, browser: _FakeInteractiveBrowser) -> None:
+        self.browser = browser
+
+    async def discover_sources(
+        self, query: str, *, max_sources: int = 6, cancel_event: asyncio.Event | None = None
+    ) -> list[DiscoveredSource]:
+        return [
+            DiscoveredSource(
+                id="src-1",
+                url="https://docs.example.org/overview",
+                title="Overview Docs",
+                domain="docs.example.org",
+            ),
+            DiscoveredSource(
+                id="src-2",
+                url="https://spec.example.org/ipc",
+                title="IPC Spec",
+                domain="spec.example.org",
+            ),
+            DiscoveredSource(
+                id="src-3",
+                url="https://guide.example.org/notes",
+                title="Guide Notes",
+                domain="guide.example.org",
+            ),
+        ][:max_sources]
+
+    async def open_browser_session(self) -> _FakeInteractiveBrowser:
+        return self.browser
+
+
+def _recv_until(ws: Any, target_type: str, max_msgs: int = 20) -> list[dict[str, Any]]:
+    msgs: list[dict[str, Any]] = []
+    for _ in range(max_msgs):
+        msg = ws.receive_json()
+        msgs.append(msg)
+        if msg["type"] == target_type:
+            return msgs
+    raise AssertionError(f"Did not receive '{target_type}' within {max_msgs} messages: {msgs}")
+
+
+def test_full_hitl_ws_lifecycle_zero_ollama_calls(tmp_path: Path) -> None:
+    cfg = Settings(
+        _env_file=None,
+        dice_sessions_dir=str(tmp_path / "sessions"),
+        dice_logbook_path=str(tmp_path / "logs" / "logbook.jsonl"),
+        dice_synthesis_enabled=False,
+    )
+    browser = _FakeInteractiveBrowser()
+    engine = _FakeResearchEngine(browser)
+
+    # Assert zero HTTP calls are made to Ollama
+    with respx.mock(assert_all_called=False) as router:
+        ollama_route = router.post("http://127.0.0.1:11434/api/chat")
+        app = create_app(settings=cfg, research_engine=engine)  # type: ignore[arg-type]
+
         with TestClient(app) as client:
             with client.websocket_connect("/ws/research") as ws:
                 ws.send_json(
                     {
                         "type": "submit_research",
+                        "payload": {"requestId": "req-hitl-1", "query": "Tauri IPC", "mode": "text"},
+                    }
+                )
+
+                msgs = _recv_until(ws, "source.active_changed")
+                types = [m["type"] for m in msgs]
+                assert "research.submitted" in types
+                assert "sources.discovered" in types
+                assert "source.queue_ready" in types
+                assert types[-1] == "source.active_changed"
+
+                # Only the first source was opened (no auto-advance, no 3 tabs)
+                assert browser.opened_urls == ["https://docs.example.org/overview"]
+
+                # Empty selection is rejected with EMPTY_SELECTION
+                ws.send_json({"type": "save_highlight", "payload": {"requestId": "req-hitl-1"}})
+                err_msg = ws.receive_json()
+                assert err_msg["type"] == "error"
+                assert err_msg["payload"]["code"] == "EMPTY_SELECTION"
+
+                # Save two verbatim highlights on src-1
+                browser.selections.append("First verbatim quote from Overview.")
+                ws.send_json({"type": "save_highlight", "payload": {"requestId": "req-hitl-1"}})
+                hl1 = ws.receive_json()
+                assert hl1["type"] == "highlight.saved"
+                assert hl1["payload"]["highlight"]["passage"] == "First verbatim quote from Overview."
+                hl1_id = hl1["payload"]["highlight"]["id"]
+
+                browser.selections.append("Second verbatim quote from Overview.")
+                ws.send_json({"type": "save_highlight", "payload": {"requestId": "req-hitl-1"}})
+                hl2 = ws.receive_json()
+                assert hl2["type"] == "highlight.saved"
+
+                # Add a personal note linked to source + highlight
+                ws.send_json(
+                    {
+                        "type": "add_note",
                         "payload": {
-                            "requestId": "req-happy",
-                            "query": "Tauri v2 IPC",
-                            "mode": "text",
+                            "requestId": "req-hitl-1",
+                            "sourceId": "src-1",
+                            "highlightId": hl1_id,
+                            "text": "Compare this with IPC spec.",
                         },
                     }
                 )
+                note_msg = ws.receive_json()
+                assert note_msg["type"] == "note.saved"
+                assert note_msg["payload"]["note"]["highlightId"] == hl1_id
 
-                received = []
-                while True:
-                    msg = ws.receive_json()
-                    received.append(msg)
-                    if msg["type"] == "research.completed":
-                        break
+                # Stale requestId is rejected
+                ws.send_json({"type": "next_source", "payload": {"requestId": "req-stale"}})
+                stale_err = ws.receive_json()
+                assert stale_err["type"] == "error"
+                assert stale_err["payload"]["code"] == "STALE_REQUEST_ID"
 
-                types = [m["type"] for m in received]
-                assert types[0] == "research.submitted"
-                assert "source.discovered" in types
-                assert "source.processing" in types
-                assert "source.completed" in types
-                assert "synthesis.progress" in types
-                assert "gatekeeper.validation" in types
-                assert types[-1] == "research.completed"
-
-                # Verify 1-based index on source.processing
-                proc_events = [m for m in received if m["type"] == "source.processing"]
-                assert [e["payload"]["index"] for e in proc_events] == [1, 2]
-
-                # Re-submitting same completed requestId does not restart it
-                ws.send_json(
-                    {
-                        "type": "submit_research",
-                        "payload": {"requestId": "req-happy", "query": "Tauri v2 IPC"},
-                    }
+                # Advance to src-2
+                ws.send_json({"type": "next_source", "payload": {"requestId": "req-hitl-1"}})
+                adv_msgs = _recv_until(ws, "source.active_changed")
+                assert any(
+                    m["type"] == "source.reviewed" and m["payload"]["sourceId"] == "src-1"
+                    for m in adv_msgs
                 )
-                ws.send_json({"type": "ping"})
-                pong = ws.receive_json()
-                assert pong["type"] == "pong"
+                assert adv_msgs[-1]["payload"]["sourceId"] == "src-2"
+                assert browser.opened_urls == [
+                    "https://docs.example.org/overview",
+                    "https://spec.example.org/ipc",
+                ]
 
-
-def test_gatekeeper_flagged_completes_and_failed_fails(test_settings: Settings) -> None:
-    with _mock_ollama_chat(gatekeeper_status="flagged", gatekeeper_notes="Partial corroboration"):
-        app = create_app(
-            settings=test_settings,
-            research_engine=MockResearchEngineAdapter(step_delay_seconds=0.0),
-        )
-        with TestClient(app) as client:
-            with client.websocket_connect("/ws/research") as ws:
-                ws.send_json(
-                    {
-                        "type": "submit_research",
-                        "payload": {"requestId": "req-flag", "query": "Flagged test"},
-                    }
+                # Skip src-2 -> opens src-3
+                ws.send_json({"type": "skip_source", "payload": {"requestId": "req-hitl-1"}})
+                skip_msgs = _recv_until(ws, "source.active_changed")
+                assert any(
+                    m["type"] == "source.skipped" and m["payload"]["sourceId"] == "src-2"
+                    for m in skip_msgs
                 )
-                events = []
-                while True:
-                    msg = ws.receive_json()
-                    events.append(msg)
-                    if msg["type"] in ("research.completed", "research.failed"):
-                        break
-                assert events[-1]["type"] == "research.completed"
-                gk = [e for e in events if e["type"] == "gatekeeper.validation"][-1]
-                assert gk["payload"]["status"] == "flagged"
+                assert skip_msgs[-1]["payload"]["sourceId"] == "src-3"
 
-    with _mock_ollama_chat(gatekeeper_status="failed", gatekeeper_notes="Unsupported conclusion"):
-        app = create_app(
-            settings=test_settings,
-            research_engine=MockResearchEngineAdapter(step_delay_seconds=0.0),
-        )
-        with TestClient(app) as client:
-            with client.websocket_connect("/ws/research") as ws:
-                ws.send_json(
-                    {
-                        "type": "submit_research",
-                        "payload": {"requestId": "req-fail", "query": "Failed test"},
-                    }
-                )
-                events = []
-                while True:
-                    msg = ws.receive_json()
-                    events.append(msg)
-                    if msg["type"] in ("research.completed", "research.failed"):
-                        break
-                assert events[-1]["type"] == "research.failed"
-                assert "Unsupported conclusion" in events[-1]["payload"]["error"]
+                # Finish src-3 -> Gatekeeper validation + research.completed
+                ws.send_json({"type": "next_source", "payload": {"requestId": "req-hitl-1"}})
+                done_msgs = _recv_until(ws, "research.completed")
+                val_msg = next(m for m in done_msgs if m["type"] == "gatekeeper.validation")
+                assert val_msg["payload"]["passed"] is True
+                assert val_msg["payload"]["status"] == "passed"
+
+                comp = done_msgs[-1]["payload"]
+                assert comp["synthesisDisabled"] is True
+                assert comp["passed"] is True
+                assert comp["validationStatus"] == "passed"
+                assert len(comp["highlights"]) == 2
+                assert len(comp["notes"]) == 1
+                assert len(comp["citations"]) == 2
+                assert browser.closed is True
+
+        assert not ollama_route.called
+
+    # Verify JSON session file persisted on disk
+    session_file = tmp_path / "sessions" / "req-hitl-1.json"
+    assert session_file.exists()
 
 
-def test_single_active_job_guard_resume_deferred_and_invalid_json(test_settings: Settings) -> None:
-    with _mock_ollama_chat():
-        app = create_app(
-            settings=test_settings,
-            research_engine=MockResearchEngineAdapter(step_delay_seconds=0.05),
-        )
-        with TestClient(app) as client:
-            with client.websocket_connect("/ws/research") as ws:
-                # Invalid JSON does not crash socket
-                ws.send_text("{bad json")
-                err_invalid = ws.receive_json()
-                assert err_invalid["type"] == "error"
-                assert err_invalid["payload"]["code"] == "INVALID_COMMAND"
-
-                # Deferred resume_research returns UNSUPPORTED_OPERATION
-                ws.send_json(
-                    {
-                        "type": "resume_research",
-                        "payload": {"requestId": "req-1"},
-                    }
-                )
-                err_resume = ws.receive_json()
-                assert err_resume["type"] == "error"
-                assert err_resume["payload"]["code"] == "UNSUPPORTED_OPERATION"
-                assert err_resume["payload"]["command"] == "resume_research"
-
-                # Submit active job
-                ws.send_json(
-                    {
-                        "type": "submit_research",
-                        "payload": {"requestId": "req-active", "query": "Active query"},
-                    }
-                )
-                first = ws.receive_json()
-                assert first["type"] == "research.submitted"
-
-                # Concurrent submit with different requestId is rejected without clobbering active job
-                ws.send_json(
-                    {
-                        "type": "submit_research",
-                        "payload": {"requestId": "req-second", "query": "Second query"},
-                    }
-                )
-                saw_busy_error = False
-                saw_completed = False
-                for _ in range(30):
-                    msg = ws.receive_json()
-                    if msg["type"] == "error" and msg["payload"]["code"] == "JOB_ALREADY_ACTIVE":
-                        saw_busy_error = True
-                    assert msg["type"] != "research.failed"
-                    if msg["type"] == "research.completed":
-                        assert msg["payload"]["requestId"] == "req-active"
-                        saw_completed = True
-                        break
-                assert saw_busy_error
-                assert saw_completed
-
-
-def test_stop_research_and_disconnect_reconnect_replay(test_settings: Settings) -> None:
-    # 1. Stop research propagates cancellation
-    app_stop = create_app(
-        settings=test_settings,
-        research_engine=MockResearchEngineAdapter(step_delay_seconds=0.08),
+def test_reconnect_and_request_state_idempotent_no_duplicates(tmp_path: Path) -> None:
+    cfg = Settings(
+        _env_file=None,
+        dice_sessions_dir=str(tmp_path / "sessions"),
+        dice_logbook_path=str(tmp_path / "logs" / "logbook.jsonl"),
     )
-    with TestClient(app_stop) as client:
-        with client.websocket_connect("/ws/research") as ws:
-            ws.send_json(
+    browser = _FakeInteractiveBrowser()
+    browser.selections.append("Persisted quote.")
+    engine = _FakeResearchEngine(browser)
+    app = create_app(settings=cfg, research_engine=engine)  # type: ignore[arg-type]
+
+    with TestClient(app) as client:
+        with client.websocket_connect("/ws/research") as ws1:
+            ws1.send_json(
                 {
                     "type": "submit_research",
-                    "payload": {"requestId": "req-stop", "query": "Stop test"},
+                    "payload": {"requestId": "req-reconn", "query": "Reconnect test"},
                 }
             )
-            sub = ws.receive_json()
-            assert sub["type"] == "research.submitted"
-            ws.send_json({"type": "stop_research", "payload": {"requestId": "req-stop"}})
-            while True:
-                msg = ws.receive_json()
-                if msg["type"] == "research.stopped":
-                    assert msg["payload"]["requestId"] == "req-stop"
-                    break
+            _recv_until(ws1, "source.active_changed")
+            ws1.send_json({"type": "save_highlight", "payload": {"requestId": "req-reconn"}})
+            _recv_until(ws1, "highlight.saved")
 
-    # 2. Disconnect does not cancel job; reconnect replays active job and completes
-    with _mock_ollama_chat():
-        app_recon = create_app(
-            settings=test_settings,
-            research_engine=MockResearchEngineAdapter(step_delay_seconds=0.05),
-        )
-        with TestClient(app_recon) as client:
-            with client.websocket_connect("/ws/research") as ws1:
-                ws1.send_json(
-                    {
-                        "type": "submit_research",
-                        "payload": {"requestId": "req-recon", "query": "Reconnect test"},
-                    }
-                )
-                assert ws1.receive_json()["type"] == "research.submitted"
+        # Reconnect on new WebSocket -> receives a single idempotent research.state
+        with client.websocket_connect("/ws/research") as ws2:
+            state_msg = ws2.receive_json()
+            assert state_msg["type"] == "research.state"
+            p = state_msg["payload"]
+            assert p["requestId"] == "req-reconn"
+            assert p["state"] == "reviewing"
+            assert p["activeSourceId"] == "src-1"
+            assert len(p["highlights"]) == 1
+            assert p["synthesisDisabled"] is True
 
-            # Reconnect on new socket while job is still running
-            with client.websocket_connect("/ws/research") as ws2:
-                replayed_or_live = []
-                while True:
-                    msg = ws2.receive_json()
-                    replayed_or_live.append(msg)
-                    if msg["type"] == "research.completed":
-                        break
-                assert any(m["type"] == "research.submitted" for m in replayed_or_live)
-                assert replayed_or_live[-1]["payload"]["requestId"] == "req-recon"
+            # Explicit request_state returns the same single snapshot
+            ws2.send_json({"type": "request_state", "payload": {"requestId": "req-reconn"}})
+            explicit_state = ws2.receive_json()
+            assert explicit_state["type"] == "research.state"
+            assert len(explicit_state["payload"]["highlights"]) == 1
+
+            # Stop research cleanly closes browser and emits research.cancelled
+            ws2.send_json({"type": "stop_research", "payload": {"requestId": "req-reconn"}})
+            cancel_msgs = _recv_until(ws2, "research.cancelled")
+            assert cancel_msgs[-1]["payload"]["requestId"] == "req-reconn"
+            assert browser.closed is True

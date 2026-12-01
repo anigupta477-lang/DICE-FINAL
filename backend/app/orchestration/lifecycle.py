@@ -16,11 +16,9 @@ logger = logging.getLogger(__name__)
 
 ACTIVE_STATES: frozenset[ResearchState] = frozenset(
     {
-        "request_submitted",
-        "research_running",
-        "source_processing",
-        "synthesis_running",
-        "validation_running",
+        "discovering",
+        "awaiting_review",
+        "reviewing",
     }
 )
 
@@ -28,24 +26,18 @@ TERMINAL_STATES: frozenset[ResearchState] = frozenset(
     {
         "completed",
         "failed",
-        "interrupted",
+        "cancelled",
     }
 )
 
 ALLOWED_JOB_TRANSITIONS: dict[ResearchState, frozenset[ResearchState]] = {
-    "idle": frozenset({"request_submitted"}),
-    "request_submitted": frozenset({"research_running", "failed", "interrupted"}),
-    "research_running": frozenset(
-        {"research_running", "source_processing", "synthesis_running", "failed", "interrupted"}
-    ),
-    "source_processing": frozenset(
-        {"source_processing", "synthesis_running", "failed", "interrupted"}
-    ),
-    "synthesis_running": frozenset({"validation_running", "failed", "interrupted"}),
-    "validation_running": frozenset({"completed", "failed", "interrupted"}),
+    "idle": frozenset({"discovering"}),
+    "discovering": frozenset({"awaiting_review", "failed", "cancelled"}),
+    "awaiting_review": frozenset({"reviewing", "completed", "failed", "cancelled"}),
+    "reviewing": frozenset({"reviewing", "completed", "failed", "cancelled"}),
     "completed": frozenset(),
     "failed": frozenset(),
-    "interrupted": frozenset(),
+    "cancelled": frozenset(),
 }
 
 ALLOWED_AGENT_TRANSITIONS: dict[AgentStatus, frozenset[AgentStatus]] = {
@@ -93,7 +85,7 @@ class JobWorkflowStateMachine:
         self,
         *,
         request_id: str,
-        initial_state: ResearchState = "request_submitted",
+        initial_state: ResearchState = "discovering",
         logbook: WorkflowLogbook | None = None,
     ) -> None:
         self.request_id = request_id

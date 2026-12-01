@@ -1,4 +1,4 @@
-"""Single-active-job manager with idempotency, cancellation, and reconnect replay."""
+"""Single-active-job manager with idempotency, cancellation, and research.state replay."""
 
 from __future__ import annotations
 
@@ -11,33 +11,58 @@ from fastapi import WebSocket
 
 from app.models.events import (
     make_error,
-    make_gatekeeper_validation,
+    make_research_state,
     make_research_submitted,
-    make_source_discovered,
-    make_synthesis_progress,
 )
 from app.models.jobs import JobRecord
 from app.orchestration.coordinator import ResearchCoordinator
+from app.storage.session_store import SessionStore
 
 logger = logging.getLogger(__name__)
 
 _MAX_TERMINAL_HISTORY = 100
 
 
-class JobManager:
-    """Manages active WebSocket clients and enforces single-job execution."""
+def build_research_state_event(job: JobRecord) -> dict[str, Any]:
+    """Build a single idempotent research.state snapshot for a JobRecord."""
+    return make_research_state(
+        request_id=job.request_id,
+        state=job.state,
+        query=job.query,
+        sources=job.sources,
+        active_source_id=job.active_source_id,
+        highlights=job.highlights,
+        notes=job.notes,
+        citations=job.citations,
+        validation_status=job.validation_status,
+        validation_notes=job.validation_notes,
+        passed=job.validation_passed,
+        error=job.error,
+        timestamp=job.updated_at,
+    )
 
-    def __init__(self, coordinator_factory: Any = None) -> None:
+
+class JobManager:
+    """Manages active WebSocket clients and enforces single-job HITL execution."""
+
+    def __init__(
+        self,
+        coordinator_factory: Any = None,
+        session_store: SessionStore | None = None,
+    ) -> None:
         self._lock = asyncio.Lock()
         self._connections: set[WebSocket] = set()
         self._active_job: JobRecord | None = None
         self._terminal_history: OrderedDict[str, JobRecord] = OrderedDict()
         self._coordinator: ResearchCoordinator | None = None
         self._coordinator_factory = coordinator_factory
+        self._session_store = session_store
 
     def set_coordinator(self, coordinator: ResearchCoordinator) -> None:
         """Bind the ResearchCoordinator instance."""
         self._coordinator = coordinator
+        if self._session_store is None:
+            self._session_store = coordinator.session_store
 
     @property
     def active_job_id(self) -> str | None:
@@ -86,6 +111,11 @@ class JobManager:
 
             if request_id in self._terminal_history:
                 logger.info("Duplicate submit for terminal job", extra={"request_id": request_id})
+                if websocket is not None:
+                    await self.send_to_socket(
+                        websocket,
+                        build_research_state_event(self._terminal_history[request_id]),
+                    )
                 return ("duplicate_terminal", None)
 
             if self._active_job is not None:
@@ -123,70 +153,141 @@ class JobManager:
                     while len(self._terminal_history) > _MAX_TERMINAL_HISTORY:
                         self._terminal_history.popitem(last=False)
 
+    def _resolve_active_job(
+        self,
+        request_id: str,
+        command: str,
+    ) -> tuple[JobRecord | None, dict[str, Any] | None]:
+        job = self._active_job
+        if job is None:
+            return (
+                None,
+                make_error(
+                    code="JOB_NOT_ACTIVE",
+                    message=f"No active job found for requestId '{request_id}'.",
+                    request_id=request_id,
+                    command=command,
+                ),
+            )
+        if job.request_id != request_id:
+            return (
+                None,
+                make_error(
+                    code="STALE_REQUEST_ID",
+                    message=f"requestId '{request_id}' does not match active session '{job.request_id}'.",
+                    request_id=request_id,
+                    command=command,
+                ),
+            )
+        return (job, None)
+
+    async def save_highlight(
+        self,
+        request_id: str,
+        *,
+        source_id: str | None = None,
+    ) -> dict[str, Any] | None:
+        assert self._coordinator is not None
+        job, err = self._resolve_active_job(request_id, "save_highlight")
+        if err is not None or job is None:
+            return err
+        return await self._coordinator.handle_save_highlight(job, source_id=source_id)
+
+    async def add_note(
+        self,
+        request_id: str,
+        *,
+        source_id: str,
+        text: str,
+        highlight_id: str | None = None,
+    ) -> dict[str, Any] | None:
+        assert self._coordinator is not None
+        job, err = self._resolve_active_job(request_id, "add_note")
+        if err is not None or job is None:
+            return err
+        return await self._coordinator.handle_add_note(
+            job,
+            source_id=source_id,
+            text=text,
+            highlight_id=highlight_id,
+        )
+
+    async def next_source(self, request_id: str) -> dict[str, Any] | None:
+        assert self._coordinator is not None
+        job, err = self._resolve_active_job(request_id, "next_source")
+        if err is not None or job is None:
+            return err
+        return await self._coordinator.handle_next_source(job)
+
+    async def skip_source(self, request_id: str) -> dict[str, Any] | None:
+        assert self._coordinator is not None
+        job, err = self._resolve_active_job(request_id, "skip_source")
+        if err is not None or job is None:
+            return err
+        return await self._coordinator.handle_skip_source(job)
+
     async def stop_job(self, request_id: str) -> bool:
         """Signal cooperative cancellation to the matching active job."""
         async with self._lock:
-            if self._active_job is not None and self._active_job.request_id == request_id:
-                logger.info("Stopping active job", extra={"request_id": request_id})
-                self._active_job.cancel_event.set()
-                return True
-        return False
+            job = self._active_job
+            if job is None or job.request_id != request_id:
+                return False
+            logger.info("Stopping active job", extra={"request_id": request_id})
+            job.cancel_event.set()
 
-    def resume_job(self, request_id: str) -> dict[str, Any]:
-        """V1 defers checkpoint-based resume_research; return structured unsupported error."""
-        logger.info("Rejected deferred resume_research command", extra={"request_id": request_id})
-        return make_error(
-            code="UNSUPPORTED_OPERATION",
-            message="Checkpoint-based resume_research is deferred in V1.",
-            request_id=request_id,
-            command="resume_research",
+        if self._coordinator is not None:
+            await self._coordinator.handle_stop_research(job)
+        return True
+
+    def get_state_snapshot(self, request_id: str | None = None) -> dict[str, Any]:
+        """Return a single idempotent research.state snapshot or JOB_NOT_FOUND error."""
+        if request_id is not None:
+            if self._active_job is not None and self._active_job.request_id == request_id:
+                return build_research_state_event(self._active_job)
+            if request_id in self._terminal_history:
+                return build_research_state_event(self._terminal_history[request_id])
+            if self._session_store is not None:
+                loaded = self._session_store.load_job(request_id)
+                if loaded is not None:
+                    return build_research_state_event(loaded)
+            return make_error(
+                code="JOB_NOT_FOUND",
+                message=f"No research session found for requestId '{request_id}'.",
+                request_id=request_id,
+                command="request_state",
+            )
+
+        if self._active_job is not None:
+            return build_research_state_event(self._active_job)
+        if self._terminal_history:
+            last_job = next(reversed(self._terminal_history.values()))
+            return build_research_state_event(last_job)
+        return make_research_state(
+            request_id="",
+            state="idle",
+            query="",
+            sources=[],
+            active_source_id=None,
+            highlights=[],
+            notes=[],
+            citations=[],
+            validation_status="pending",
+            error=None,
         )
 
     async def replay_active_job(self, websocket: WebSocket) -> None:
-        """Replay minimal catch-up state for an active job to a newly connected socket."""
+        """Send a single idempotent research.state snapshot on connect if a job is active."""
         job = self._active_job
         if job is None:
             return
-
-        await self.send_to_socket(
-            websocket,
-            make_research_submitted(job.request_id, job.query, job.created_at),
-        )
-        if job.sources_discovered:
-            await self.send_to_socket(
-                websocket,
-                make_source_discovered(job.request_id, job.sources_discovered, job.updated_at),
-            )
-        for ev in list(job.sources_completed.values()):
-            await self.send_to_socket(websocket, ev)
-        if job.active_source_event is not None:
-            await self.send_to_socket(websocket, job.active_source_event)
-        for agent_ev in list(job.agent_statuses.values()):
-            await self.send_to_socket(websocket, agent_ev)
-        if job.synthesis_progress > 0:
-            await self.send_to_socket(
-                websocket,
-                make_synthesis_progress(
-                    job.request_id,
-                    job.synthesis_progress,
-                    job.synthesis_step or "Synthesizing",
-                ),
-            )
-        if job.validation_status != "pending":
-            await self.send_to_socket(
-                websocket,
-                make_gatekeeper_validation(
-                    job.request_id,
-                    job.validation_status,
-                    notes=job.validation_notes,
-                ),
-            )
+        await self.send_to_socket(websocket, build_research_state_event(job))
 
     async def shutdown(self) -> None:
         """Cancel any active job cleanly on server shutdown."""
         job = self._active_job
         if job is not None:
             job.cancel_event.set()
+            job.done_event.set()
             if job.task is not None and not job.task.done():
                 job.task.cancel()
                 try:
