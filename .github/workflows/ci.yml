@@ -134,7 +134,9 @@ jobs:
       - name: Install system deps only (browser cache hit)
         if: steps.pw-cache.outputs.cache-hit == 'true'
         run: python -m playwright install-deps chromium
-      - run: python -m pytest research/tests -q
+      # Headed-browser test (ResearchConfig.headless defaults to False) needs a display;
+      # playwright install-deps provides xvfb.
+      - run: xvfb-run -a python -m pytest research/tests -q
 
   rust:
     name: DICE desktop (cargo check + test)
