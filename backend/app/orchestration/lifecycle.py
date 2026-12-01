@@ -1,4 +1,24 @@
-"""Job lifecycle state helpers and implicit workflow monitoring state machines."""
+"""Job lifecycle state helpers and validated workflow state machines.
+
+Final transition tables (authoritative; anything not listed is rejected with
+``InvalidTransitionError`` and leaves state, history, timestamps and the highest
+stage seen untouched):
+
+Job (ResearchState)
+    idle            -> discovering
+    discovering     -> awaiting_review | failed | cancelled
+    awaiting_review -> reviewing | completed | failed | cancelled
+    reviewing       -> reviewing | completed | failed | cancelled
+    completed / failed / cancelled -> (terminal, immutable)
+
+Agent (AgentStatus)
+    idle      -> running | waiting | stopped | error
+    waiting   -> running | stopped | error
+    running   -> completed | error | stopped | waiting
+    completed / error / stopped -> (terminal, immutable)
+    Order rule: ``running`` for a pipeline stage lower than the highest stage already
+    started (scout_swarm=0, synthesis=1, gatekeeper=2) is rejected.
+"""
 
 from __future__ import annotations
 
@@ -66,6 +86,15 @@ def is_terminal_state(state: ResearchState) -> bool:
     return state in TERMINAL_STATES
 
 
+class InvalidTransitionError(ValueError):
+    """Raised when a state machine rejects a transition; no state was mutated."""
+
+    def __init__(self, message: str, *, from_state: str, to_state: str) -> None:
+        super().__init__(message)
+        self.from_state = from_state
+        self.to_state = to_state
+
+
 @dataclass(frozen=True)
 class StateTransitionRecord:
     """Single observed transition recorded by a monitoring state machine."""
@@ -92,8 +121,38 @@ class JobWorkflowStateMachine:
         self.state: ResearchState = initial_state
         self.logbook = logbook
         self.history: list[StateTransitionRecord] = []
+        self.rejections: list[tuple[str, str]] = []
         self._started_at = time.monotonic()
         self._state_entered_at = self._started_at
+
+    def _reject(self, from_state: str, to_state: str, reason: str | None) -> InvalidTransitionError:
+        logger.warning(
+            "Rejected job workflow transition",
+            extra={
+                "request_id": self.request_id,
+                "from_state": from_state,
+                "to_state": to_state,
+                "reason": reason,
+            },
+        )
+        self.rejections.append((from_state, to_state))
+        if self.logbook is not None:
+            self.logbook.record(
+                request_id=self.request_id,
+                event="job_transition",
+                from_state=from_state,
+                to_state=to_state,
+                valid=False,
+                detail=reason,
+            )
+        return InvalidTransitionError(
+            f"Invalid job transition {from_state} -> {to_state}",
+            from_state=from_state,
+            to_state=to_state,
+        )
+
+    def can_transition(self, to_state: ResearchState) -> bool:
+        return to_state in ALLOWED_JOB_TRANSITIONS.get(self.state, frozenset())
 
     def transition(
         self,
@@ -101,29 +160,18 @@ class JobWorkflowStateMachine:
         *,
         reason: str | None = None,
     ) -> StateTransitionRecord:
-        """Record and validate a job state transition without interrupting execution."""
+        """Validate then apply a job transition; raise InvalidTransitionError without mutating."""
+        if not self.can_transition(to_state):
+            raise self._reject(self.state, to_state, reason)
+
         now = time.monotonic()
         duration_ms = (now - self._state_entered_at) * 1000.0
-        allowed = ALLOWED_JOB_TRANSITIONS.get(self.state, frozenset())
-        valid = to_state in allowed
-
-        if not valid:
-            logger.warning(
-                "Unexpected job workflow transition",
-                extra={
-                    "request_id": self.request_id,
-                    "from_state": self.state,
-                    "to_state": to_state,
-                    "reason": reason,
-                },
-            )
-
         record = StateTransitionRecord(
             from_state=self.state,
             to_state=to_state,
             timestamp=utc_now_iso(),
             duration_ms=round(duration_ms, 2),
-            valid=valid,
+            valid=True,
             reason=reason,
         )
         self.history.append(record)
@@ -137,7 +185,7 @@ class JobWorkflowStateMachine:
                 from_state=record.from_state,
                 to_state=record.to_state,
                 duration_ms=record.duration_ms,
-                valid=valid,
+                valid=True,
                 detail=reason,
             )
 
@@ -145,7 +193,8 @@ class JobWorkflowStateMachine:
 
     @property
     def anomaly_count(self) -> int:
-        return sum(1 for r in self.history if not r.valid)
+        """Number of rejected transition attempts (history holds applied ones only)."""
+        return len(self.rejections)
 
     def summary(self) -> dict[str, Any]:
         """Return a summary of the observed job workflow execution."""
@@ -179,6 +228,7 @@ class AgentStateMachine:
         self._entered_at: dict[AgentId, float] = {}
         self._highest_stage_seen = -1
         self.history: list[StateTransitionRecord] = []
+        self.rejections: list[tuple[str, str]] = []
 
     def transition(
         self,
@@ -187,27 +237,16 @@ class AgentStateMachine:
         *,
         detail: str | None = None,
     ) -> StateTransitionRecord:
-        """Record and validate an agent status transition and pipeline order."""
-        now = time.monotonic()
+        """Validate then apply an agent transition; raise InvalidTransitionError without mutating."""
         prev_status = self.states[agent_id]
-        entered = self._entered_at.get(agent_id, now)
-        duration_ms = (now - entered) * 1000.0
-
         allowed = ALLOWED_AGENT_TRANSITIONS.get(prev_status, frozenset())
-        valid_transition = to_status in allowed
-
         stage_idx = PIPELINE_AGENT_ORDER[agent_id]
-        valid_order = True
-        if to_status == "running":
-            if stage_idx < self._highest_stage_seen:
-                valid_order = False
-            else:
-                self._highest_stage_seen = stage_idx
+        valid_transition = to_status in allowed
+        valid_order = not (to_status == "running" and stage_idx < self._highest_stage_seen)
 
-        valid = valid_transition and valid_order
-        if not valid:
+        if not (valid_transition and valid_order):
             logger.warning(
-                "Unexpected agent state transition",
+                "Rejected agent state transition",
                 extra={
                     "request_id": self.request_id,
                     "agent_id": agent_id,
@@ -216,13 +255,35 @@ class AgentStateMachine:
                     "valid_order": valid_order,
                 },
             )
+            self.rejections.append((f"{agent_id}:{prev_status}", f"{agent_id}:{to_status}"))
+            if self.logbook is not None:
+                self.logbook.record(
+                    request_id=self.request_id,
+                    event="agent_transition",
+                    agent_id=agent_id,
+                    from_state=prev_status,
+                    to_state=to_status,
+                    valid=False,
+                    detail=detail,
+                )
+            raise InvalidTransitionError(
+                f"Invalid agent transition {agent_id}: {prev_status} -> {to_status}",
+                from_state=f"{agent_id}:{prev_status}",
+                to_state=f"{agent_id}:{to_status}",
+            )
+
+        now = time.monotonic()
+        entered = self._entered_at.get(agent_id, now)
+        duration_ms = (now - entered) * 1000.0
+        if to_status == "running":
+            self._highest_stage_seen = max(self._highest_stage_seen, stage_idx)
 
         record = StateTransitionRecord(
             from_state=f"{agent_id}:{prev_status}",
             to_state=f"{agent_id}:{to_status}",
             timestamp=utc_now_iso(),
             duration_ms=round(duration_ms, 2),
-            valid=valid,
+            valid=True,
             reason=detail,
         )
         self.history.append(record)
@@ -237,7 +298,7 @@ class AgentStateMachine:
                 from_state=prev_status,
                 to_state=to_status,
                 duration_ms=record.duration_ms,
-                valid=valid,
+                valid=True,
                 detail=detail,
             )
 
@@ -245,4 +306,5 @@ class AgentStateMachine:
 
     @property
     def anomaly_count(self) -> int:
-        return sum(1 for r in self.history if not r.valid)
+        """Number of rejected transition attempts (history holds applied ones only)."""
+        return len(self.rejections)
