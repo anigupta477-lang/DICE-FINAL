@@ -1,4 +1,4 @@
-import { useEffect, useRef, type MouseEvent, type PointerEvent } from 'react';
+import { useEffect, useRef, type KeyboardEvent, type MouseEvent, type PointerEvent } from 'react';
 import { useOrbState } from '../../hooks/useOrbState';
 import { startOrbDrag, toggleSidebar } from '../../services/desktop';
 import './Orb.css';
@@ -45,6 +45,7 @@ export function Orb() {
     if (event.button !== 0) {
       return;
     }
+    event.currentTarget.setPointerCapture?.(event.pointerId);
     pointerStartRef.current = {
       screenX: event.screenX,
       screenY: event.screenY,
@@ -62,7 +63,7 @@ export function Orb() {
     const dy = event.screenY - start.screenY;
     if (Math.hypot(dx, dy) > DRAG_THRESHOLD_PX) {
       start.dragged = true;
-      void startOrbDrag();
+      void startOrbDrag().catch((err) => console.warn('[DICE Orb] drag failed:', err));
     }
   };
 
@@ -82,6 +83,13 @@ export function Orb() {
     event.preventDefault();
   };
 
+  const handleKeyDown = (event: KeyboardEvent<HTMLButtonElement>) => {
+    if (event.key === 'Enter' || event.key === ' ') {
+      event.preventDefault();
+      void toggleSidebar();
+    }
+  };
+
   return (
     <div className="dice-orb-stage" onContextMenu={handleContextMenu}>
       <div ref={wrapperRef} className="dice-orb-wrapper" data-state={orbVisualState}>
@@ -98,6 +106,7 @@ export function Orb() {
           onPointerMove={handlePointerMove}
           onPointerUp={handlePointerUp}
           onPointerCancel={handlePointerCancel}
+          onKeyDown={handleKeyDown}
         />
       </div>
     </div>

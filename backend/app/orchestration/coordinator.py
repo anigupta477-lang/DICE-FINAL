@@ -90,6 +90,7 @@ class ResearchCoordinator:
         session_store: SessionStore | None = None,
         logbook: WorkflowLogbook | None = None,
         remote_browser_factory: Callable[[JobRecord], Awaitable[InteractiveBrowserSession]] | None = None,
+        on_before_terminal_broadcast: Any = None,
     ) -> None:
         self.settings = settings
         self.research_engine = research_engine
@@ -99,8 +100,12 @@ class ResearchCoordinator:
         self.session_store = session_store or SessionStore(settings.dice_sessions_dir)
         self.logbook = logbook
         self._remote_browser_factory = remote_browser_factory
+        self._on_before_terminal_broadcast = on_before_terminal_broadcast
         self._job_sms: dict[str, JobWorkflowStateMachine] = {}
         self._agent_sms: dict[str, AgentStateMachine] = {}
+
+    def set_before_terminal_broadcast(self, callback: Any) -> None:
+        self._on_before_terminal_broadcast = callback
 
     def _persist(self, job: JobRecord) -> None:
         try:
@@ -229,25 +234,9 @@ class ResearchCoordinator:
 
     async def _open_source_at(self, job: JobRecord, index: int) -> None:
         src = job.sources[index]
-        if not self._transition_job(job, None, "reviewing", reason=f"Reviewing {src.id}"):
+        if not self._transition_job(job, None, "reviewing", reason=f"Opening {src.id}"):
             return
-        src.status = "reviewing"
-        src.error = None
         job.active_source_id = src.id
-        self._persist(job)
-
-        await self.broadcast(
-            make_source_active_changed(
-                job.request_id,
-                source_id=src.id,
-                url=src.url,
-                title=src.title,
-                domain=src.domain,
-                index=index + 1,
-                total=len(job.sources),
-                status="reviewing",
-            )
-        )
 
         if job.browser_session is None:
             raise ResearchEngineError("Browser session is not open.")
@@ -257,10 +246,24 @@ class ResearchCoordinator:
                 src.url,
                 cancel_event=job.cancel_event,
             )
+            src.status = "reviewing"
+            src.error = None
             if not src.title and opened.title:
                 src.title = opened.title
             job.updated_at = utc_now_iso()
             self._persist(job)
+            await self.broadcast(
+                make_source_active_changed(
+                    job.request_id,
+                    source_id=src.id,
+                    url=src.url,
+                    title=src.title,
+                    domain=src.domain,
+                    index=index + 1,
+                    total=len(job.sources),
+                    status="reviewing",
+                )
+            )
         except EngineCancelledError:
             raise
         except SourceOpenError as exc:
@@ -312,7 +315,12 @@ class ResearchCoordinator:
             logbook=self.logbook,
         )
         self._job_sms[job.request_id] = job_sm
-        agent_sm = AgentStateMachine(request_id=job.request_id, logbook=self.logbook)
+        agent_sm = AgentStateMachine(
+            request_id=job.request_id,
+            logbook=self.logbook,
+            synthesis_enabled=self.settings.dice_synthesis_enabled,
+            enforce_prerequisites=True,
+        )
         self._agent_sms[job.request_id] = agent_sm
         if self.logbook is not None:
             self.logbook.record(
@@ -544,6 +552,8 @@ class ResearchCoordinator:
             self._persist(job)
 
             await self.broadcast(make_highlight_saved(job.request_id, hl, timestamp=now))
+            if job.cancel_event.is_set() and job.state not in ("completed", "failed", "cancelled"):
+                await self._handle_cancelled(job, reason="Stopped by user")
             return None
 
     async def handle_add_note(
@@ -612,6 +622,8 @@ class ResearchCoordinator:
             self._persist(job)
 
             await self.broadcast(make_note_saved(job.request_id, note, timestamp=now))
+            if job.cancel_event.is_set() and job.state not in ("completed", "failed", "cancelled"):
+                await self._handle_cancelled(job, reason="Stopped by user")
             return None
 
     async def _require_active_review_session(
@@ -639,7 +651,12 @@ class ResearchCoordinator:
                 )
         return None
 
-    async def handle_next_source(self, job: JobRecord) -> dict[str, Any] | None:
+    async def handle_next_source(
+        self,
+        job: JobRecord,
+        *,
+        source_id: str | None = None,
+    ) -> dict[str, Any] | None:
         """Mark active source reviewed (unless failed/skipped) and advance or complete."""
         async with job.command_lock:
             err = await self._require_active_review_session(
@@ -651,19 +668,40 @@ class ResearchCoordinator:
                 return err
 
             found = self._find_source(job, job.active_source_id)
-            if found is not None:
-                _, active_src = found
-                if active_src.status == "reviewing":
-                    active_src.status = "reviewed"
-                    job.updated_at = utc_now_iso()
-                    self._persist(job)
-                    await self.broadcast(make_source_reviewed(job.request_id, active_src.id))
+            if found is None:
+                return make_error(
+                    code="INVALID_SOURCE",
+                    message="Active source not found in session.",
+                    request_id=job.request_id,
+                    command="next_source",
+                )
+            _, active_src = found
+            if source_id is not None and source_id != active_src.id:
+                return make_error(
+                    code="SOURCE_MISMATCH",
+                    message=f"sourceId '{source_id}' does not match active source '{active_src.id}'.",
+                    request_id=job.request_id,
+                    command="next_source",
+                )
+
+            if active_src.status == "reviewing":
+                active_src.status = "reviewed"
+                job.updated_at = utc_now_iso()
+                self._persist(job)
+                await self.broadcast(make_source_reviewed(job.request_id, active_src.id))
 
             await self._advance_or_complete(job)
+            if job.cancel_event.is_set() and job.state not in ("completed", "failed", "cancelled"):
+                await self._handle_cancelled(job, reason="Stopped by user")
             return None
 
-    async def handle_skip_source(self, job: JobRecord) -> dict[str, Any] | None:
-        """Mark active source skipped and advance or complete."""
+    async def handle_skip_source(
+        self,
+        job: JobRecord,
+        *,
+        source_id: str | None = None,
+    ) -> dict[str, Any] | None:
+        """Mark active source skipped (never overwriting failed) and advance or complete."""
         async with job.command_lock:
             err = await self._require_active_review_session(
                 job,
@@ -674,14 +712,31 @@ class ResearchCoordinator:
                 return err
 
             found = self._find_source(job, job.active_source_id)
-            if found is not None:
-                _, active_src = found
+            if found is None:
+                return make_error(
+                    code="INVALID_SOURCE",
+                    message="Active source not found in session.",
+                    request_id=job.request_id,
+                    command="skip_source",
+                )
+            _, active_src = found
+            if source_id is not None and source_id != active_src.id:
+                return make_error(
+                    code="SOURCE_MISMATCH",
+                    message=f"sourceId '{source_id}' does not match active source '{active_src.id}'.",
+                    request_id=job.request_id,
+                    command="skip_source",
+                )
+
+            if active_src.status == "reviewing":
                 active_src.status = "skipped"
                 job.updated_at = utc_now_iso()
                 self._persist(job)
                 await self.broadcast(make_source_skipped(job.request_id, active_src.id))
 
             await self._advance_or_complete(job)
+            if job.cancel_event.is_set() and job.state not in ("completed", "failed", "cancelled"):
+                await self._handle_cancelled(job, reason="Stopped by user")
             return None
 
     async def _advance_or_complete(self, job: JobRecord) -> None:
@@ -706,6 +761,15 @@ class ResearchCoordinator:
         job.active_source_id = None
         await self._close_browser(job)
 
+        job.validation_status = "running"
+        await self.broadcast(
+            make_gatekeeper_validation(
+                job.request_id,
+                status="running",
+                passed=False,
+                notes="Validating structural evidence integrity",
+            )
+        )
         await self._emit_agent(
             job, "gatekeeper", "running", "Validating structural evidence integrity"
         )
@@ -757,11 +821,13 @@ class ResearchCoordinator:
         )
         job.final_event = completed_ev
         job.updated_at = completed_ev["payload"]["timestamp"]
+        if self._on_before_terminal_broadcast is not None:
+            await self._on_before_terminal_broadcast(job)
         await self.broadcast(completed_ev)
         job.done_event.set()
 
     async def handle_stop_research(self, job: JobRecord) -> None:
-        """Cooperatively cancel an active HITL session."""
+        """Cooperatively cancel an active HITL session without racing or deadlocking on command_lock (D05)."""
         job.cancel_event.set()
         if job.state in ("awaiting_review", "reviewing") and not job.command_lock.locked():
             async with job.command_lock:
@@ -791,6 +857,8 @@ class ResearchCoordinator:
         cancelled_ev = make_research_cancelled(job.request_id, reason=reason)
         job.final_event = cancelled_ev
         job.updated_at = cancelled_ev["payload"]["timestamp"]
+        if self._on_before_terminal_broadcast is not None:
+            await self._on_before_terminal_broadcast(job)
         await self.broadcast(cancelled_ev)
         job.done_event.set()
 
@@ -814,5 +882,7 @@ class ResearchCoordinator:
         failed_ev = make_research_failed(job.request_id, error=error_message)
         job.final_event = failed_ev
         job.updated_at = failed_ev["payload"]["timestamp"]
+        if self._on_before_terminal_broadcast is not None:
+            await self._on_before_terminal_broadcast(job)
         await self.broadcast(failed_ev)
         job.done_event.set()

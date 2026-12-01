@@ -98,11 +98,21 @@ export function parseBackendEvent(raw: string): BackendEvent | null {
       return null;
     }
 
-    const candidate = parsed as { type: unknown; payload: unknown; seq?: unknown };
+    const candidate = parsed as {
+      type: unknown;
+      payload: unknown;
+      seq?: unknown;
+      eventVersion?: unknown;
+    };
+    if ('eventVersion' in parsed && candidate.eventVersion !== 1) {
+      return null;
+    }
+
     if (
       typeof candidate.type !== 'string' ||
       typeof candidate.payload !== 'object' ||
-      candidate.payload === null
+      candidate.payload === null ||
+      Array.isArray(candidate.payload)
     ) {
       return null;
     }
@@ -122,9 +132,32 @@ export function parseBackendEvent(raw: string): BackendEvent | null {
       return null;
     }
 
+    if (!isValidEventPayload(candidate.type as BackendEvent['type'], candidate.payload as Record<string, unknown>)) {
+      return null;
+    }
+
     return candidate as BackendEvent;
   } catch {
     return null;
+  }
+}
+
+function isValidEventPayload(type: BackendEvent['type'], payload: Record<string, unknown>): boolean {
+  switch (type) {
+    case 'sources.discovered':
+    case 'source.queue_ready':
+      return Array.isArray(payload.sources);
+    case 'source.active_changed':
+    case 'source.reviewed':
+    case 'source.skipped':
+    case 'source.failed':
+      return typeof payload.sourceId === 'string';
+    case 'research.failed':
+      return typeof payload.error === 'string';
+    case 'error':
+      return typeof payload.code === 'string' && typeof payload.message === 'string';
+    default:
+      return true;
   }
 }
 
@@ -246,6 +279,7 @@ export class ResearchClient {
         const isReconnect = this.hasConnectedOnce || this.reconnectAttempts > 0;
         this.hasConnectedOnce = true;
         this.reconnectAttempts = 0;
+        this.lastSeq = 0;
         this.setStatus('connected', null);
         if (isReconnect && this.activeRequestId) {
           this.requestState(this.activeRequestId, this.lastSeqByRequest.get(this.activeRequestId));
@@ -260,7 +294,6 @@ export class ResearchClient {
         if (!event) {
           return;
         }
-
         const payload = event.payload as { requestId?: unknown };
         const requestId = typeof payload.requestId === 'string' ? payload.requestId : null;
 
@@ -299,7 +332,11 @@ export class ResearchClient {
       };
     } catch {
       this.ws = null;
-      this.setStatus('disconnected', 'Backend unavailable');
+      if (!this.manualDisconnect) {
+        this.scheduleReconnect();
+      } else {
+        this.setStatus('disconnected', 'Backend unavailable');
+      }
     }
   }
 

@@ -227,6 +227,7 @@ export type ClientCommand =
       commandId?: string;
       payload: {
         requestId: string;
+        sourceId?: string;
       };
     }
   | {
@@ -234,6 +235,7 @@ export type ClientCommand =
       commandId?: string;
       payload: {
         requestId: string;
+        sourceId?: string;
       };
     }
   | {
@@ -610,6 +612,9 @@ export function deriveOrbVisualState(state: DiceAppState): OrbVisualState {
   if (state.voice?.state === 'error') {
     return 'error';
   }
+  if (state.connectionStatus === 'error') {
+    return 'error';
+  }
 
   switch (state.research.state) {
     case 'failed':
@@ -623,7 +628,7 @@ export function deriveOrbVisualState(state: DiceAppState): OrbVisualState {
       return 'completed';
     case 'idle':
     case 'cancelled':
-      return state.connectionStatus === 'error' ? 'error' : 'idle';
+      return 'idle';
     default:
       return 'idle';
   }
@@ -672,6 +677,24 @@ function countProcessedSources(sources: SourceItem[]): number {
   ).length;
 }
 
+const TERMINAL_RESEARCH_STATES = new Set<ResearchState>(['completed', 'failed', 'cancelled']);
+
+function isTerminalResearchState(state: ResearchState): boolean {
+  return TERMINAL_RESEARCH_STATES.has(state);
+}
+
+const LATE_ACTIVE_EVENTS = new Set<BackendEvent['type']>([
+  'sources.discovered',
+  'source.queue_ready',
+  'source.active_changed',
+  'highlight.saved',
+  'note.saved',
+  'source.reviewed',
+  'source.skipped',
+  'source.failed',
+  'agent.status',
+]);
+
 function reduceBackendEvent(state: DiceAppState, event: BackendEvent): DiceAppState {
   if (event.type === 'pong') {
     return state;
@@ -683,6 +706,9 @@ function reduceBackendEvent(state: DiceAppState, event: BackendEvent): DiceAppSt
       return state;
     }
     if (code === 'JOB_NOT_ACTIVE' && command === 'stop_research') {
+      if (isTerminalResearchState(state.research.state)) {
+        return state;
+      }
       return withDerivedOrb({
         ...state,
         research: {
@@ -743,6 +769,13 @@ function reduceBackendEvent(state: DiceAppState, event: BackendEvent): DiceAppSt
     ) {
       return state;
     }
+    if (
+      isTerminalResearchState(state.research.state) &&
+      payload.requestId === state.research.requestId &&
+      !isTerminalResearchState(payload.state)
+    ) {
+      return state;
+    }
 
     const sources = dedupeById(payload.sources).sort((a, b) => a.order - b.order);
     const highlights = dedupeById(payload.highlights);
@@ -785,6 +818,10 @@ function reduceBackendEvent(state: DiceAppState, event: BackendEvent): DiceAppSt
   }
 
   if (!state.research.requestId || event.payload.requestId !== state.research.requestId) {
+    return state;
+  }
+
+  if (isTerminalResearchState(state.research.state) && LATE_ACTIVE_EVENTS.has(event.type)) {
     return state;
   }
 

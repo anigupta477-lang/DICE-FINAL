@@ -74,6 +74,19 @@ class JobManager:
         self._coordinator = coordinator
         if self._session_store is None:
             self._session_store = coordinator.session_store
+        if hasattr(coordinator, "set_before_terminal_broadcast"):
+            coordinator.set_before_terminal_broadcast(self._release_active_slot)
+
+    async def _release_active_slot(self, job: JobRecord) -> None:
+        """Release active-job slot before terminal broadcast so follow-up submits succeed immediately (D04)."""
+        async with self._lock:
+            uid = getattr(job, "user_id", "local") or "local"
+            if self._active_jobs.get(uid) is job:
+                self._active_jobs.pop(uid, None)
+            hist = self._terminal_history.setdefault(uid, OrderedDict())
+            hist[job.request_id] = job
+            while len(hist) > _MAX_TERMINAL_HISTORY:
+                hist.popitem(last=False)
 
     @property
     def _active_job(self) -> JobRecord | None:
@@ -128,9 +141,19 @@ class JobManager:
                 if not conns:
                     self._user_connections.pop(user_id, None)
 
+    def _stamp_envelope(self, payload: dict[str, Any]) -> dict[str, Any]:
+        if "eventVersion" in payload and "seq" in payload:
+            return payload
+        self._event_seq += 1
+        stamped = dict(payload)
+        stamped.setdefault("eventVersion", 1)
+        stamped.setdefault("seq", self._event_seq)
+        return stamped
+
     async def send_to_socket(self, websocket: WebSocket, payload: dict[str, Any]) -> None:
+        stamped = self._stamp_envelope(payload)
         try:
-            await websocket.send_json(payload)
+            await websocket.send_json(stamped)
         except Exception:
             self.disconnect(websocket)
 
@@ -188,6 +211,8 @@ class JobManager:
                         "Failed to persist sequenced event",
                         extra={"request_id": request_id, "seq": seq},
                     )
+
+        event.setdefault("eventVersion", 1)
 
         stale: list[WebSocket] = []
         for ws in list(self._user_connections.get(target_user_id, set())):
@@ -270,6 +295,18 @@ class JobManager:
                         build_research_state_event(user_hist[request_id]),
                     )
                 return ("duplicate_terminal", None)
+
+            if self._session_store is not None:
+                persisted = self._session_store.load_job(request_id, user_id=user_id)
+                if persisted is not None and persisted.state in ("completed", "failed", "cancelled"):
+                    logger.info("Duplicate submit for persisted terminal job", extra={"request_id": request_id})
+                    hist = self._terminal_history.setdefault(user_id, OrderedDict())
+                    hist[request_id] = persisted
+                    while len(hist) > _MAX_TERMINAL_HISTORY:
+                        hist.popitem(last=False)
+                    if websocket is not None:
+                        await self.send_to_socket(websocket, build_research_state_event(persisted))
+                    return ("duplicate_terminal", None)
 
             if active_job is not None:
                 logger.warning(
@@ -412,6 +449,7 @@ class JobManager:
         *,
         user_id: str = "local",
         command_id: str | None = None,
+        source_id: str | None = None,
     ) -> dict[str, Any] | None:
         assert self._coordinator is not None
         if self._is_duplicate_command(user_id, command_id):
@@ -419,7 +457,7 @@ class JobManager:
         job, err = self._resolve_active_job(request_id, "next_source", user_id=user_id)
         if err is not None or job is None:
             return err
-        result_err = await self._coordinator.handle_next_source(job)
+        result_err = await self._coordinator.handle_next_source(job, source_id=source_id)
         if result_err is None:
             self._record_command(
                 user_id, command_id, request_id=request_id, command_type="next_source"
@@ -432,6 +470,7 @@ class JobManager:
         *,
         user_id: str = "local",
         command_id: str | None = None,
+        source_id: str | None = None,
     ) -> dict[str, Any] | None:
         assert self._coordinator is not None
         if self._is_duplicate_command(user_id, command_id):
@@ -439,7 +478,7 @@ class JobManager:
         job, err = self._resolve_active_job(request_id, "skip_source", user_id=user_id)
         if err is not None or job is None:
             return err
-        result_err = await self._coordinator.handle_skip_source(job)
+        result_err = await self._coordinator.handle_skip_source(job, source_id=source_id)
         if result_err is None:
             self._record_command(
                 user_id, command_id, request_id=request_id, command_type="skip_source"

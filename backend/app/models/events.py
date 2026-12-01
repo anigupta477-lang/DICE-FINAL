@@ -169,12 +169,12 @@ class AddNoteCommand(BaseModel):
 
 class NextSourceCommand(BaseModel):
     type: Literal["next_source"]
-    payload: RequestIdPayload
+    payload: SaveHighlightPayload
 
 
 class SkipSourceCommand(BaseModel):
     type: Literal["skip_source"]
-    payload: RequestIdPayload
+    payload: SaveHighlightPayload
 
 
 class StopResearchCommand(BaseModel):

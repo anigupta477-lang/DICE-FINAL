@@ -181,7 +181,21 @@ export function useOrbState(options: UseOrbStateOptions = {}): UseOrbStateResult
   const forwardCommand = useCallback(
     (command: ResearchCommandMessage): boolean => {
       if (role === 'sidebar') {
-        void dispatchResearchCommand(command);
+        void dispatchResearchCommand(command).catch((err) => {
+          const message =
+            err instanceof Error ? err.message : 'Failed to send command to DICE Orb.';
+          dispatchAndSync({
+            type: 'BACKEND_EVENT',
+            event: {
+              type: 'error',
+              payload: {
+                code: 'IPC_FORWARD_FAILED',
+                message,
+                timestamp: new Date().toISOString(),
+              },
+            },
+          });
+        });
         return true;
       }
 
@@ -333,7 +347,14 @@ export function useOrbState(options: UseOrbStateOptions = {}): UseOrbStateResult
         voiceRequestIdsRef.current.delete(event.payload.requestId);
         void speakText(`Research failed. ${event.payload.error}`);
       } else if (event.type === 'research.cancelled') {
-        voiceRequestIdsRef.current.delete(event.payload.requestId);
+        if (voiceRequestIdsRef.current.has(event.payload.requestId)) {
+          voiceRequestIdsRef.current.delete(event.payload.requestId);
+          void speakText('Research stopped.');
+        }
+      } else if (event.type === 'error') {
+        if (event.payload.requestId && voiceRequestIdsRef.current.has(event.payload.requestId)) {
+          void speakText(event.payload.message);
+        }
       }
     },
     [role, speakText],
@@ -823,7 +844,10 @@ export function useOrbState(options: UseOrbStateOptions = {}): UseOrbStateResult
     if (!requestId) return false;
     return forwardCommand({
       type: 'next_source',
-      payload: { requestId },
+      payload: {
+        requestId,
+        sourceId: stateRef.current.research.activeSourceId ?? undefined,
+      },
     });
   }, [forwardCommand]);
 
@@ -832,7 +856,10 @@ export function useOrbState(options: UseOrbStateOptions = {}): UseOrbStateResult
     if (!requestId) return false;
     return forwardCommand({
       type: 'skip_source',
-      payload: { requestId },
+      payload: {
+        requestId,
+        sourceId: stateRef.current.research.activeSourceId ?? undefined,
+      },
     });
   }, [forwardCommand]);
 
@@ -892,25 +919,26 @@ export function useOrbState(options: UseOrbStateOptions = {}): UseOrbStateResult
           return `Researching ${parsed.query}.`;
         case 'save_highlight':
           return researchActive && saveHighlight()
-            ? 'Saving highlight.'
+            ? null
             : 'No active source to highlight.';
         case 'next_source':
           return researchActive && nextSource()
-            ? 'Opening next source.'
+            ? null
             : 'No active research session.';
         case 'skip_source':
           return researchActive && skipSource()
-            ? 'Skipping this source.'
+            ? null
             : 'No active research session.';
         case 'stop':
           // "Stop" said over DICE's own voice means "be quiet", which listening already did.
           if (interruptedSpeechRef.current || !researchActive) {
             return null;
           }
-          return stopResearch() ? 'Stopping research.' : null;
+          stopResearch();
+          return null;
         case 'stop_research':
           return researchActive && stopResearch()
-            ? 'Stopping research.'
+            ? null
             : 'No active research session to stop.';
         case 'explain':
           return explainActiveSource(parsed.prompt, signal);

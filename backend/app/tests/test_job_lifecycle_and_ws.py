@@ -195,7 +195,9 @@ def test_full_hitl_ws_lifecycle_zero_ollama_calls(tmp_path: Path) -> None:
                 # Finish src-3 -> Gatekeeper validation + research.completed
                 ws.send_json({"type": "next_source", "payload": {"requestId": "req-hitl-1"}})
                 done_msgs = _recv_until(ws, "research.completed")
-                val_msg = next(m for m in done_msgs if m["type"] == "gatekeeper.validation")
+                val_msgs = [m for m in done_msgs if m["type"] == "gatekeeper.validation"]
+                assert val_msgs[0]["payload"]["status"] == "running"
+                val_msg = val_msgs[-1]
                 assert val_msg["payload"]["passed"] is True
                 assert val_msg["payload"]["status"] == "passed"
 

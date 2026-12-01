@@ -107,6 +107,7 @@ async def research_websocket(websocket: WebSocket) -> None:
                     command.payload.requestId,
                     user_id=user.user_id,
                     command_id=command.payload.commandId,
+                    source_id=command.payload.sourceId,
                 )
                 if err is not None:
                     await job_manager.send_to_socket(websocket, err)
@@ -115,6 +116,7 @@ async def research_websocket(websocket: WebSocket) -> None:
                     command.payload.requestId,
                     user_id=user.user_id,
                     command_id=command.payload.commandId,
+                    source_id=command.payload.sourceId,
                 )
                 if err is not None:
                     await job_manager.send_to_socket(websocket, err)

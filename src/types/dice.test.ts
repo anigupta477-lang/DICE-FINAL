@@ -537,4 +537,106 @@ describe('deriveOrbVisualState & reduceDiceState', () => {
     expect(state.research.validationStatus).toBe('failed');
     expect(state.research.validationIssues).toEqual(['Highlight hl-1 requestId mismatch']);
   });
+
+  it('D17: prioritizes connectionStatus error over active research states in deriveOrbVisualState', () => {
+    const base = createInitialDiceState();
+    for (const researchState of ['discovering', 'awaiting_review', 'reviewing', 'completed'] as const) {
+      expect(
+        deriveOrbVisualState({
+          ...base,
+          connectionStatus: 'error',
+          research: { ...base.research, state: researchState },
+        }),
+      ).toBe('error');
+    }
+  });
+
+  it('D03: does not overwrite terminal research state to cancelled on JOB_NOT_ACTIVE stop_research', () => {
+    const base = createInitialDiceState();
+    for (const terminalState of ['completed', 'failed', 'cancelled'] as const) {
+      const state = {
+        ...base,
+        research: {
+          ...base.research,
+          requestId: 'req-term',
+          state: terminalState,
+        },
+      };
+      const next = reduceDiceState(state, {
+        type: 'BACKEND_EVENT',
+        event: {
+          type: 'error',
+          payload: {
+            code: 'JOB_NOT_ACTIVE',
+            command: 'stop_research',
+            message: 'No active job',
+            requestId: 'req-term',
+            timestamp: '2026-12-01T12:05:00Z',
+          },
+        },
+      });
+      expect(next.research.state).toBe(terminalState);
+    }
+  });
+
+  it('D02: ignores late active events and non-terminal research.state for the same terminal requestId', () => {
+    const base = createInitialDiceState();
+    const terminal = {
+      ...base,
+      research: {
+        ...base.research,
+        requestId: 'req-done',
+        state: 'completed' as const,
+      },
+    };
+
+    const lateEvents: BackendEvent[] = [
+      {
+        type: 'source.active_changed',
+        payload: {
+          requestId: 'req-done',
+          sourceId: 's1',
+          url: 'https://example.com',
+          title: 'Ex',
+          index: 1,
+          total: 1,
+          status: 'reviewing',
+          timestamp: '2026-12-01T12:06:00Z',
+        },
+      },
+      {
+        type: 'agent.status',
+        payload: {
+          requestId: 'req-done',
+          agentId: 'scout_swarm',
+          label: 'Scout',
+          status: 'running',
+          detail: 'Late update',
+          timestamp: '2026-12-01T12:06:01Z',
+        },
+      },
+      {
+        type: 'research.state',
+        payload: {
+          requestId: 'req-done',
+          query: 'Late state',
+          state: 'reviewing',
+          activeSourceId: 's1',
+          sources: [],
+          highlights: [],
+          notes: [],
+          citations: [],
+          validationStatus: 'pending',
+          validationNotes: '',
+          synthesisDisabled: true,
+          timestamp: '2026-12-01T12:06:02Z',
+        },
+      },
+    ];
+
+    for (const event of lateEvents) {
+      const next = reduceDiceState(terminal, { type: 'BACKEND_EVENT', event });
+      expect(next).toBe(terminal);
+    }
+  });
 });

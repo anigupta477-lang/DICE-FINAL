@@ -217,9 +217,18 @@ class AgentStateMachine:
         *,
         request_id: str,
         logbook: WorkflowLogbook | None = None,
+        synthesis_enabled: bool = True,
+        enforce_prerequisites: bool = False,
     ) -> None:
         self.request_id = request_id
         self.logbook = logbook
+        self.synthesis_enabled = synthesis_enabled
+        self.enforce_prerequisites = enforce_prerequisites
+        self._active_stages: tuple[AgentId, ...] = (
+            ("scout_swarm", "synthesis", "gatekeeper")
+            if synthesis_enabled
+            else ("scout_swarm", "gatekeeper")
+        )
         self.states: dict[AgentId, AgentStatus] = {
             "scout_swarm": "idle",
             "synthesis": "idle",
@@ -240,11 +249,16 @@ class AgentStateMachine:
         """Validate then apply an agent transition; raise InvalidTransitionError without mutating."""
         prev_status = self.states[agent_id]
         allowed = ALLOWED_AGENT_TRANSITIONS.get(prev_status, frozenset())
-        stage_idx = PIPELINE_AGENT_ORDER[agent_id]
-        valid_transition = to_status in allowed
+        stage_enabled = agent_id in self._active_stages
+        stage_idx = self._active_stages.index(agent_id) if stage_enabled else PIPELINE_AGENT_ORDER[agent_id]
+        valid_transition = to_status in allowed and stage_enabled
         valid_order = not (to_status == "running" and stage_idx < self._highest_stage_seen)
+        valid_prereqs = True
+        if self.enforce_prerequisites and to_status == "running" and stage_enabled and stage_idx > 0:
+            prev_stage = self._active_stages[stage_idx - 1]
+            valid_prereqs = self.states[prev_stage] == "completed"
 
-        if not (valid_transition and valid_order):
+        if not (valid_transition and valid_order and valid_prereqs):
             logger.warning(
                 "Rejected agent state transition",
                 extra={
@@ -253,6 +267,8 @@ class AgentStateMachine:
                     "from_state": prev_status,
                     "to_state": to_status,
                     "valid_order": valid_order,
+                    "valid_prereqs": valid_prereqs,
+                    "stage_enabled": stage_enabled,
                 },
             )
             self.rejections.append((f"{agent_id}:{prev_status}", f"{agent_id}:{to_status}"))

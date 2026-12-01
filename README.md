@@ -47,6 +47,12 @@ Hackathon teams move fast, which often results in inconsistent Git commit histor
 - `backend/research/models.py`
 
 **ML Frameworks:** FastAPI, Pydantic, React, Starlette, Uvicorn, Vite
+
+**DICE Research Workflow:**
+DICE uses a human-in-the-loop (HITL) sequential source-review workflow rather than autonomous end-to-end synthesis:
+- The research agent discovers and queues sources for step-by-step user review (`next_source`, `skip_source`, `save_highlight`, `add_note`).
+- Automated synthesis is disabled by default (`enable_synthesis=False`).
+- The Gatekeeper (`backend/app/agents/gatekeeper/agent.py`) performs structural and grounding validation on the session's collected sources, highlights, and notes.
 <!-- whackiest:section:model-architecture:end -->
 
 <!-- whackiest:section:datasets:start -->

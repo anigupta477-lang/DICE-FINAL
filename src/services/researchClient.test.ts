@@ -106,6 +106,32 @@ describe('parseBackendEvent', () => {
     expect(parseBackendEvent(JSON.stringify({ type: 'pong', payload: null }))).toBeNull();
     expect(parseBackendEvent(JSON.stringify({ type: 'error', payload: 'bad' }))).toBeNull();
   });
+
+  it('validates required payload fields per event type (D19)', () => {
+    expect(parseBackendEvent(JSON.stringify({ type: 'sources.discovered', payload: {} }))).toBeNull();
+    expect(parseBackendEvent(JSON.stringify({ type: 'source.queue_ready', payload: { sources: 'not-array' } }))).toBeNull();
+    expect(parseBackendEvent(JSON.stringify({ type: 'sources.discovered', payload: { sources: [] } }))).not.toBeNull();
+
+    for (const type of ['source.active_changed', 'source.reviewed', 'source.skipped', 'source.failed']) {
+      expect(parseBackendEvent(JSON.stringify({ type, payload: {} }))).toBeNull();
+      expect(parseBackendEvent(JSON.stringify({ type, payload: { sourceId: 's1' } }))).not.toBeNull();
+    }
+
+    expect(parseBackendEvent(JSON.stringify({ type: 'research.failed', payload: {} }))).toBeNull();
+    expect(parseBackendEvent(JSON.stringify({ type: 'research.failed', payload: { error: 'boom' } }))).not.toBeNull();
+
+    expect(parseBackendEvent(JSON.stringify({ type: 'error', payload: { code: 'ERR' } }))).toBeNull();
+    expect(parseBackendEvent(JSON.stringify({ type: 'error', payload: { message: 'oops' } }))).toBeNull();
+  });
+
+  it('rejects non-1 eventVersion when present (D20)', () => {
+    expect(
+      parseBackendEvent(JSON.stringify({ eventVersion: 2, type: 'pong', payload: {} })),
+    ).toBeNull();
+    expect(
+      parseBackendEvent(JSON.stringify({ eventVersion: 1, type: 'pong', payload: {} })),
+    ).not.toBeNull();
+  });
 });
 
 describe('ResearchClient', () => {
@@ -480,6 +506,30 @@ describe('ResearchClient', () => {
         data: { finalUrl: 'https://example.com/' },
       },
     });
+  });
+
+  it('schedules reconnect when createWebSocket throws in connect() (D18)', () => {
+    let attempts = 0;
+    const ws = new MockWebSocket();
+    const client = new ResearchClient({
+      baseReconnectDelayMs: 500,
+      maxReconnectAttempts: 2,
+      createWebSocket: () => {
+        attempts += 1;
+        if (attempts === 1) {
+          throw new Error('ECONNREFUSED');
+        }
+        return ws;
+      },
+    });
+
+    client.connect();
+    expect(client.getStatus()).toBe('reconnecting');
+
+    vi.advanceTimersByTime(500);
+    expect(attempts).toBe(2);
+    ws.triggerOpen();
+    expect(client.getStatus()).toBe('connected');
   });
 });
 
