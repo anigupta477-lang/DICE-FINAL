@@ -133,7 +133,9 @@ DICE-FINAL/
 ├── docs/
 │   ├── BACKEND_AUDIT.md
 │   ├── BACKEND_CONTRACT.md
-│   └── FRONTEND_INTEGRATION_BLOCKERS.md
+│   ├── FRONTEND_INTEGRATION_BLOCKERS.md
+│   ├── RESEARCH_AUDIT.md
+│   └── RESEARCH_ENGINE_CONTRACT.md
 ├── hooks/
 │   ├── commit-msg
 │   ├── pre-commit
@@ -162,8 +164,6 @@ DICE-FINAL/
 │   └── test_readme_generator.py
 ├── whackiest/
 │   ├── __init__.py
-│   ├── __main__.py
-│   ├── cli.py
 └── ...
 ```
 
@@ -175,8 +175,8 @@ DICE-FINAL/
 
 Recent changes classified with wHACKiest commit prefixes:
 
+- **`scribble`**: update personalized README [skip ci]; record approvals and verify tavily api in research contract; verify research engine contract against backend implementation
 - **`whack`**: add Phase 0 backend contract docs and Phase 1 FastAPI backend; implement compact white sidebar and research UI modules; add wHACKiest commit classifier, personalized README generator, and frontend MVP
-- **`scribble`**: update personalized README [skip ci]; update personalized README [skip ci]
 <!-- whackiest:section:recent-activity:end -->
 
 ## Development
