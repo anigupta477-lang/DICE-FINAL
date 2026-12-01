@@ -32,6 +32,8 @@ const VALID_BACKEND_EVENT_TYPES = new Set<BackendEvent['type']>([
   'research.failed',
   'research.stopped',
   'research.resumed',
+  'pong',
+  'error',
 ]);
 
 export function parseBackendEvent(raw: string): BackendEvent | null {
@@ -110,7 +112,13 @@ export class ResearchClient {
   }
 
   connect(): void {
-    if (this.ws && (this.status === 'connected' || this.status === 'connecting')) {
+    if (
+      (this.ws &&
+        (this.status === 'connected' ||
+          this.status === 'connecting' ||
+          this.status === 'reconnecting')) ||
+      (this.status === 'reconnecting' && this.reconnectTimer !== null)
+    ) {
       return;
     }
 
@@ -203,9 +211,13 @@ export class ResearchClient {
     });
   }
 
+  ping(): boolean {
+    return this.sendCommand({ type: 'ping' });
+  }
+
   private scheduleReconnect(): void {
     if (this.reconnectAttempts >= this.maxReconnectAttempts) {
-      this.setStatus('disconnected', null);
+      this.setStatus('disconnected', 'Backend unavailable');
       return;
     }
 

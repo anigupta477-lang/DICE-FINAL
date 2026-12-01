@@ -5,7 +5,9 @@ export interface ResearchProgressProps {
 }
 
 export function ResearchProgress({ research }: ResearchProgressProps) {
-  const { totalSources, processedSources, synthesisProgress, state } = research;
+  const { totalSources, processedSources, synthesisProgress, state, currentStep, sources } = research;
+  const completedCount = sources.filter((s) => s.status === 'completed').length;
+  const failedCount = sources.filter((s) => s.status === 'failed').length;
 
   let percent = 0;
   if (state === 'completed') {
@@ -21,7 +23,16 @@ export function ResearchProgress({ research }: ResearchProgressProps) {
       <div className="dice-section-header">
         <span className="dice-section-title">Sources</span>
         <span className="dice-progress-count">
-          {processedSources} / {totalSources}
+          {completedCount > 0 || failedCount > 0 ? (
+            <>
+              {processedSources} / {totalSources}
+              {failedCount > 0 && (
+                <span className="dice-progress-failed"> · {failedCount} failed</span>
+              )}
+            </>
+          ) : (
+            `${processedSources} / ${totalSources}`
+          )}
         </span>
       </div>
       <div
@@ -37,6 +48,11 @@ export function ResearchProgress({ research }: ResearchProgressProps) {
           style={{ width: `${percent}%` }}
         />
       </div>
+      {currentStep && (
+        <p className="dice-progress-step" title={currentStep}>
+          {currentStep}
+        </p>
+      )}
     </section>
   );
 }

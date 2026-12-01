@@ -1,10 +1,17 @@
 import { useCallback, useEffect, useReducer, useRef } from 'react';
 import {
   broadcastState,
+  dispatchResearchCommand,
+  getBackendStatus,
   getShortcutStatus,
+  isTauriRuntime,
+  onBackendStatus,
+  onResearchCommand,
   onSidebarVisibility,
   onStateSync,
+  onStateSyncRequest,
   onVoiceToggle,
+  requestStateSync,
   updateVoiceShortcut,
 } from '../services/desktop';
 import { ResearchClient } from '../services/researchClient';
@@ -14,12 +21,23 @@ import {
   type DiceAction,
   type DiceAppState,
   type OrbVisualState,
+  type ResearchState,
   type ShortcutStatus,
 } from '../types/dice';
+
+const ACTIVE_RESEARCH_STATES = new Set<ResearchState>([
+  'request_submitted',
+  'research_running',
+  'source_processing',
+  'synthesis_running',
+  'validation_running',
+]);
 
 export interface UseOrbStateOptions {
   role?: 'orb' | 'sidebar';
   wsUrl?: string;
+  autoConnect?: boolean;
+  clientFactory?: () => ResearchClient;
 }
 
 export interface UseOrbStateResult {
@@ -39,25 +57,26 @@ export interface UseOrbStateResult {
 }
 
 export function useOrbState(options: UseOrbStateOptions = {}): UseOrbStateResult {
-  const { role = 'orb', wsUrl } = options;
+  const { role = 'orb', wsUrl, autoConnect = true, clientFactory } = options;
   const [state, rawDispatch] = useReducer(reduceDiceState, undefined, createInitialDiceState);
   const stateRef = useRef<DiceAppState>(state);
   stateRef.current = state;
 
   const clientRef = useRef<ResearchClient | null>(null);
   if (role === 'orb' && !clientRef.current) {
-    clientRef.current = new ResearchClient({ url: wsUrl });
+    clientRef.current = clientFactory ? clientFactory() : new ResearchClient({ url: wsUrl });
   }
 
   const dispatchAndSync = useCallback(
     (action: DiceAction, shouldBroadcast = true) => {
+      const nextState = reduceDiceState(stateRef.current, action);
+      stateRef.current = nextState;
       rawDispatch(action);
-      if (shouldBroadcast && action.type !== 'SYNC_STATE') {
-        const nextState = reduceDiceState(stateRef.current, action);
+      if (role === 'orb' && shouldBroadcast && action.type !== 'SYNC_STATE') {
         void broadcastState(nextState);
       }
     },
-    [],
+    [role],
   );
 
   useEffect(() => {
@@ -66,32 +85,73 @@ export function useOrbState(options: UseOrbStateOptions = {}): UseOrbStateResult
 
     void getShortcutStatus().then((status) => {
       if (active) {
-        rawDispatch({ type: 'SET_SHORTCUT_STATUS', status });
+        dispatchAndSync({ type: 'SET_SHORTCUT_STATUS', status }, false);
       }
     });
 
     void onSidebarVisibility(({ visible }) => {
       if (active) {
-        rawDispatch({ type: 'SET_SIDEBAR_VISIBLE', visible });
+        dispatchAndSync({ type: 'SET_SIDEBAR_VISIBLE', visible }, false);
       }
     }).then((unlisten) => {
       if (active) unlisteners.push(unlisten);
       else unlisten();
     });
 
-    void onStateSync<DiceAppState>((syncedState) => {
-      if (active && syncedState && typeof syncedState === 'object') {
-        rawDispatch({ type: 'SYNC_STATE', state: syncedState });
-      }
-    }).then((unlisten) => {
-      if (active) unlisteners.push(unlisten);
-      else unlisten();
-    });
+    if (role === 'sidebar') {
+      void onStateSync<DiceAppState>((syncedState) => {
+        if (active && syncedState && typeof syncedState === 'object') {
+          dispatchAndSync({ type: 'SYNC_STATE', state: syncedState }, false);
+        }
+      }).then((unlisten) => {
+        if (active) unlisteners.push(unlisten);
+        else unlisten();
+      });
+
+      void requestStateSync();
+    }
 
     if (role === 'orb') {
       void onVoiceToggle(() => {
         if (active) {
           dispatchAndSync({ type: 'VOICE_TOGGLED' });
+        }
+      }).then((unlisten) => {
+        if (active) unlisteners.push(unlisten);
+        else unlisten();
+      });
+
+      void onResearchCommand((command) => {
+        if (!active) return;
+        switch (command.type) {
+          case 'submit_research': {
+            if (ACTIVE_RESEARCH_STATES.has(stateRef.current.research.state)) {
+              return;
+            }
+            const { requestId, query, mode } = command.payload;
+            dispatchAndSync({
+              type: 'LOCAL_SUBMIT_RESEARCH',
+              requestId,
+              query,
+            });
+            clientRef.current?.submitResearch(requestId, query, mode ?? 'text');
+            break;
+          }
+          case 'stop_research':
+            clientRef.current?.stopResearch(command.payload.requestId);
+            break;
+          case 'resume_research':
+            clientRef.current?.resumeResearch(command.payload.requestId);
+            break;
+        }
+      }).then((unlisten) => {
+        if (active) unlisteners.push(unlisten);
+        else unlisten();
+      });
+
+      void onStateSyncRequest(() => {
+        if (active) {
+          void broadcastState(stateRef.current);
         }
       }).then((unlisten) => {
         if (active) unlisteners.push(unlisten);
@@ -114,6 +174,45 @@ export function useOrbState(options: UseOrbStateOptions = {}): UseOrbStateResult
           dispatchAndSync({ type: 'BACKEND_EVENT', event });
         }
       });
+
+      if (role === 'orb') {
+        if (isTauriRuntime()) {
+          void onBackendStatus((backendStatus) => {
+            if (!active) return;
+            if (backendStatus.ready) {
+              if (autoConnect) {
+                client.connect();
+              }
+            } else if (backendStatus.error) {
+              dispatchAndSync({
+                type: 'SET_CONNECTION_STATUS',
+                status: 'error',
+                error: backendStatus.error,
+              });
+            }
+          }).then((unlisten) => {
+            if (active) unlisteners.push(unlisten);
+            else unlisten();
+          });
+
+          void getBackendStatus().then((backendStatus) => {
+            if (!active) return;
+            if (backendStatus.ready) {
+              if (autoConnect) {
+                client.connect();
+              }
+            } else if (backendStatus.error) {
+              dispatchAndSync({
+                type: 'SET_CONNECTION_STATUS',
+                status: 'error',
+                error: backendStatus.error,
+              });
+            }
+          });
+        } else if (autoConnect) {
+          client.connect();
+        }
+      }
     }
 
     return () => {
@@ -123,7 +222,7 @@ export function useOrbState(options: UseOrbStateOptions = {}): UseOrbStateResult
       unsubEvent?.();
       client?.disconnect();
     };
-  }, [dispatchAndSync, role]);
+  }, [autoConnect, dispatchAndSync, role]);
 
   const toggleListening = useCallback(() => {
     dispatchAndSync({ type: 'VOICE_TOGGLED' });
@@ -139,9 +238,14 @@ export function useOrbState(options: UseOrbStateOptions = {}): UseOrbStateResult
   const submitResearch = useCallback(
     (query: string, mode: 'voice' | 'text' = 'text'): boolean => {
       const trimmed = query.trim();
-      if (!trimmed) {
+      if (!trimmed || ACTIVE_RESEARCH_STATES.has(stateRef.current.research.state)) {
         return false;
       }
+
+      if (role === 'sidebar' && stateRef.current.connectionStatus !== 'connected') {
+        return false;
+      }
+
       const requestId =
         typeof crypto !== 'undefined' && typeof crypto.randomUUID === 'function'
           ? crypto.randomUUID()
@@ -153,9 +257,17 @@ export function useOrbState(options: UseOrbStateOptions = {}): UseOrbStateResult
         query: trimmed,
       });
 
+      if (role === 'sidebar') {
+        void dispatchResearchCommand({
+          type: 'submit_research',
+          payload: { requestId, query: trimmed, mode },
+        });
+        return true;
+      }
+
       return clientRef.current?.submitResearch(requestId, trimmed, mode) ?? false;
     },
-    [dispatchAndSync],
+    [dispatchAndSync, role],
   );
 
   const stopResearch = useCallback((): boolean => {
@@ -163,16 +275,30 @@ export function useOrbState(options: UseOrbStateOptions = {}): UseOrbStateResult
     if (!requestId) {
       return false;
     }
+    if (role === 'sidebar') {
+      void dispatchResearchCommand({
+        type: 'stop_research',
+        payload: { requestId },
+      });
+      return true;
+    }
     return clientRef.current?.stopResearch(requestId) ?? false;
-  }, []);
+  }, [role]);
 
   const resumeResearch = useCallback((): boolean => {
     const requestId = stateRef.current.research.requestId;
     if (!requestId) {
       return false;
     }
+    if (role === 'sidebar') {
+      void dispatchResearchCommand({
+        type: 'resume_research',
+        payload: { requestId },
+      });
+      return true;
+    }
     return clientRef.current?.resumeResearch(requestId) ?? false;
-  }, []);
+  }, [role]);
 
   const resetResearch = useCallback(() => {
     dispatchAndSync({ type: 'RESET_RESEARCH' });

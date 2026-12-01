@@ -13,7 +13,7 @@ const CONNECTION_LABELS: Record<ConnectionStatus, string> = {
   connecting: 'Connecting',
   connected: 'Connected',
   reconnecting: 'Reconnecting',
-  error: 'Error',
+  error: 'Unavailable',
 };
 
 const RESEARCH_STATE_LABELS: Record<ResearchState, string> = {
@@ -77,7 +77,15 @@ export function Sidebar() {
   const { isVisible, hide } = useSidebar();
   const [copied, setCopied] = useState(false);
 
-  const { connectionStatus, shortcutStatus, agents, research } = state;
+  const { connectionStatus, connectionError, shortcutStatus, agents, research } = state;
+  const connectionBadgeLabel =
+    connectionStatus === 'error' || (connectionStatus !== 'connected' && Boolean(connectionError))
+      ? 'Unavailable'
+      : CONNECTION_LABELS[connectionStatus];
+  const connectionBadgeClass =
+    connectionStatus === 'error' || (connectionStatus !== 'connected' && Boolean(connectionError))
+      ? 'error'
+      : connectionStatus;
   const isBusy = ACTIVE_RESEARCH_STATES.has(research.state);
   const canStop = isBusy && connectionStatus === 'connected';
   const hasResults =
@@ -137,11 +145,11 @@ export function Sidebar() {
           </div>
           <div className="dice-header-controls">
             <span
-              className={`dice-conn-badge dice-conn-badge--${connectionStatus}`}
-              title={state.connectionError ?? CONNECTION_LABELS[connectionStatus]}
+              className={`dice-conn-badge dice-conn-badge--${connectionBadgeClass}`}
+              title={connectionError ?? connectionBadgeLabel}
             >
               <span className="dice-conn-dot" aria-hidden="true" />
-              {CONNECTION_LABELS[connectionStatus]}
+              {connectionBadgeLabel}
             </span>
             <button
               type="button"
@@ -158,6 +166,7 @@ export function Sidebar() {
         {/* 2. Input */}
         <ResearchInput
           connectionStatus={connectionStatus}
+          connectionError={connectionError}
           isBusy={isBusy}
           onSubmit={(q) => submitResearch(q, 'text')}
         />
@@ -222,6 +231,24 @@ export function Sidebar() {
               </div>
             )}
 
+            {research.validationStatus !== 'pending' && (
+              <div
+                className={`dice-validation-banner dice-validation-banner--${research.validationStatus}`}
+                role={
+                  research.validationStatus === 'flagged' || research.validationStatus === 'failed'
+                    ? 'status'
+                    : undefined
+                }
+              >
+                <span className="dice-validation-status">
+                  Gatekeeper: {research.validationStatus}
+                </span>
+                {research.validationNotes && (
+                  <span className="dice-validation-notes">{research.validationNotes}</span>
+                )}
+              </div>
+            )}
+
             {research.finalAnswer && (
               <div className="dice-final-answer">{research.finalAnswer}</div>
             )}
@@ -243,17 +270,24 @@ export function Sidebar() {
                 <ul className="dice-citations-list">
                   {research.citations.map((citation) => (
                     <li key={citation.id} className="dice-citation-item">
-                      <a
-                        href={citation.url}
-                        target="_blank"
-                        rel="noreferrer"
-                        className="dice-citation-link"
-                        title={citation.url}
-                      >
-                        {citation.title}
-                      </a>
-                      {citation.domain && (
-                        <span className="dice-citation-domain">{citation.domain}</span>
+                      <div className="dice-citation-row">
+                        <a
+                          href={citation.url}
+                          target="_blank"
+                          rel="noreferrer"
+                          className="dice-citation-link"
+                          title={citation.url}
+                        >
+                          {citation.title}
+                        </a>
+                        {citation.domain && (
+                          <span className="dice-citation-domain">{citation.domain}</span>
+                        )}
+                      </div>
+                      {citation.quote && (
+                        <blockquote className="dice-citation-quote">
+                          {citation.quote}
+                        </blockquote>
                       )}
                     </li>
                   ))}

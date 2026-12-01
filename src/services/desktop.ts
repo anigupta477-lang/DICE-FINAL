@@ -12,10 +12,41 @@ export interface SidebarVisibilityPayload {
   visible: boolean;
 }
 
+export interface BackendStatusPayload {
+  ready: boolean;
+  managed: boolean;
+  error: string | null;
+}
+
+export type ResearchCommandMessage =
+  | {
+      type: 'submit_research';
+      payload: {
+        requestId: string;
+        query: string;
+        mode?: 'voice' | 'text';
+      };
+    }
+  | {
+      type: 'stop_research';
+      payload: {
+        requestId: string;
+      };
+    }
+  | {
+      type: 'resume_research';
+      payload: {
+        requestId: string;
+      };
+    };
+
 export const DICE_EVENTS = {
   SIDEBAR_VISIBILITY: 'dice://sidebar-visibility',
   VOICE_TOGGLE: 'dice://voice-toggle',
   STATE_SYNC: 'dice://state-sync',
+  RESEARCH_COMMAND: 'dice://research-command',
+  STATE_SYNC_REQUEST: 'dice://state-sync-request',
+  BACKEND_STATUS: 'dice://backend-status',
 } as const;
 
 export function isTauriRuntime(): boolean {
@@ -117,4 +148,36 @@ export function onVoiceToggle(handler: () => void): Promise<UnlistenFn> {
 
 export function onStateSync<T>(handler: (payload: T) => void): Promise<UnlistenFn> {
   return safeListen<T>(DICE_EVENTS.STATE_SYNC, handler);
+}
+
+export async function dispatchResearchCommand(command: ResearchCommandMessage): Promise<void> {
+  await safeInvoke<void>('dispatch_research_command', { payload: command });
+}
+
+export async function requestStateSync(): Promise<void> {
+  await safeInvoke<void>('request_state_sync');
+}
+
+export async function getBackendStatus(): Promise<BackendStatusPayload> {
+  return safeInvoke<BackendStatusPayload>('get_backend_status', undefined, {
+    ready: false,
+    managed: false,
+    error: null,
+  });
+}
+
+export function onResearchCommand(
+  handler: (payload: ResearchCommandMessage) => void,
+): Promise<UnlistenFn> {
+  return safeListen<ResearchCommandMessage>(DICE_EVENTS.RESEARCH_COMMAND, handler);
+}
+
+export function onStateSyncRequest(handler: () => void): Promise<UnlistenFn> {
+  return safeListen<null>(DICE_EVENTS.STATE_SYNC_REQUEST, () => handler());
+}
+
+export function onBackendStatus(
+  handler: (payload: BackendStatusPayload) => void,
+): Promise<UnlistenFn> {
+  return safeListen<BackendStatusPayload>(DICE_EVENTS.BACKEND_STATUS, handler);
 }

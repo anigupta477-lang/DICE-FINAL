@@ -3,12 +3,14 @@ import type { ConnectionStatus } from '../../types/dice';
 
 export interface ResearchInputProps {
   connectionStatus: ConnectionStatus;
+  connectionError?: string | null;
   isBusy: boolean;
   onSubmit: (query: string) => boolean;
 }
 
 export function ResearchInput({
   connectionStatus,
+  connectionError,
   isBusy,
   onSubmit,
 }: ResearchInputProps) {
@@ -70,10 +72,16 @@ export function ResearchInput({
       </form>
       {!isConnected && (
         <p
-          className={`dice-input-hint${offlineNotice ? ' dice-input-hint--alert' : ''}`}
+          className={`dice-input-hint${
+            offlineNotice || connectionStatus === 'error' || connectionError
+              ? ' dice-input-hint--alert'
+              : ''
+          }`}
           role="status"
         >
-          Research backend not connected. Start the local service to run queries.
+          {connectionStatus === 'error' || connectionError
+            ? connectionError || 'Backend unavailable'
+            : 'Research backend not connected. Start the local service to run queries.'}
         </p>
       )}
     </section>

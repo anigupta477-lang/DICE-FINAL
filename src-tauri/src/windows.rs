@@ -5,6 +5,8 @@ use tauri::{AppHandle, Emitter, Manager, PhysicalPosition, PhysicalSize, State};
 
 pub const EVENT_SIDEBAR_VISIBILITY: &str = "dice://sidebar-visibility";
 pub const EVENT_STATE_SYNC: &str = "dice://state-sync";
+pub const EVENT_RESEARCH_COMMAND: &str = "dice://research-command";
+pub const EVENT_STATE_SYNC_REQUEST: &str = "dice://state-sync-request";
 
 const SIDEBAR_GAP: i32 = 12;
 const MONITOR_EDGE_PADDING: i32 = 12;
@@ -131,6 +133,7 @@ pub fn open_sidebar_near_orb_internal(
         .map_err(|e| format!("Failed to show sidebar: {e}"))?;
     let _ = sidebar.set_focus();
     emit_sidebar_visibility(app, true);
+    let _ = app.emit_to("orb", EVENT_STATE_SYNC_REQUEST, ());
     Ok(())
 }
 
@@ -174,6 +177,18 @@ pub fn toggle_sidebar(
 
 #[tauri::command]
 pub fn broadcast_state(app: AppHandle, payload: serde_json::Value) -> Result<(), String> {
-    app.emit(EVENT_STATE_SYNC, payload)
+    app.emit_to("sidebar", EVENT_STATE_SYNC, payload)
         .map_err(|e| format!("Failed to broadcast state: {e}"))
+}
+
+#[tauri::command]
+pub fn dispatch_research_command(app: AppHandle, payload: serde_json::Value) -> Result<(), String> {
+    app.emit_to("orb", EVENT_RESEARCH_COMMAND, payload)
+        .map_err(|e| format!("Failed to dispatch research command: {e}"))
+}
+
+#[tauri::command]
+pub fn request_state_sync(app: AppHandle) -> Result<(), String> {
+    app.emit_to("orb", EVENT_STATE_SYNC_REQUEST, ())
+        .map_err(|e| format!("Failed to request state sync: {e}"))
 }

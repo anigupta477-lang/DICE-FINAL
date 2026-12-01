@@ -15,6 +15,7 @@ from app.config import Settings
 from app.models.events import (
     AgentId,
     AgentStatus,
+    ResearchState,
     make_agent_status,
     make_gatekeeper_validation,
     make_research_completed,
@@ -28,6 +29,8 @@ from app.models.events import (
 )
 from app.models.jobs import JobRecord
 from app.models.research import FindingItem, ProcessingError, ResearchProgressEvent
+from app.orchestration.lifecycle import AgentStateMachine, JobWorkflowStateMachine
+from app.orchestration.logbook import WorkflowLogbook
 
 logger = logging.getLogger(__name__)
 
@@ -85,12 +88,25 @@ class ResearchCoordinator:
         synthesis_agent: SynthesisAgent,
         gatekeeper_agent: GatekeeperAgent,
         broadcast: BroadcastFn,
+        logbook: WorkflowLogbook | None = None,
     ) -> None:
         self.settings = settings
         self.research_engine = research_engine
         self.synthesis_agent = synthesis_agent
         self.gatekeeper_agent = gatekeeper_agent
         self.broadcast = broadcast
+        self.logbook = logbook
+
+    def _transition_job(
+        self,
+        job: JobRecord,
+        job_sm: JobWorkflowStateMachine,
+        next_state: ResearchState,
+        *,
+        reason: str | None = None,
+    ) -> None:
+        job.state = next_state
+        job_sm.transition(next_state, reason=reason)
 
     async def _emit_agent(
         self,
@@ -98,7 +114,11 @@ class ResearchCoordinator:
         agent_id: AgentId,
         status: AgentStatus,
         detail: str | None = None,
+        *,
+        agent_sm: AgentStateMachine | None = None,
     ) -> None:
+        if agent_sm is not None:
+            agent_sm.transition(agent_id, status, detail=detail)
         event = make_agent_status(job.request_id, agent_id, status, detail=detail)
         job.agent_statuses[agent_id] = event
         job.updated_at = event["payload"]["timestamp"]
@@ -107,23 +127,49 @@ class ResearchCoordinator:
     async def run(self, job: JobRecord) -> None:
         """Execute the full pipeline, guaranteeing a terminal state."""
         active_agent: AgentId = "scout_swarm"
+        job_sm = JobWorkflowStateMachine(
+            request_id=job.request_id,
+            initial_state=job.state,
+            logbook=self.logbook,
+        )
+        agent_sm = AgentStateMachine(
+            request_id=job.request_id,
+            logbook=self.logbook,
+        )
+        if self.logbook is not None:
+            self.logbook.record(
+                request_id=job.request_id,
+                event="job_started",
+                to_state=job.state,
+                detail=job.query,
+                metadata={"mode": job.mode, "max_sources": self.settings.dice_max_sources},
+            )
         try:
             # Stage 1 & 2: Scout Swarm + Sequential Playwright Research Engine
-            job.state = "research_running"
-            await self._emit_agent(job, "scout_swarm", "running", "Discovering sources")
+            self._transition_job(job, job_sm, "research_running", reason="Discovering sources")
+            await self._emit_agent(
+                job, "scout_swarm", "running", "Discovering sources", agent_sm=agent_sm
+            )
 
             async def on_engine_progress(progress: ResearchProgressEvent) -> None:
                 ts = progress.timestamp or utc_now_iso()
                 if progress.event_type == "sources_discovered":
                     capped = progress.sources[: self.settings.dice_max_sources]
                     job.sources_discovered = capped
-                    job.state = "research_running"
+                    self._transition_job(
+                        job, job_sm, "research_running", reason=f"Discovered {len(capped)} sources"
+                    )
                     job.updated_at = ts
                     await self.broadcast(
                         make_source_discovered(job.request_id, capped, timestamp=ts)
                     )
                 elif progress.event_type == "source_processing":
-                    job.state = "source_processing"
+                    self._transition_job(
+                        job,
+                        job_sm,
+                        "source_processing",
+                        reason=f"Processing {progress.source_id or 'source'}",
+                    )
                     ev = make_source_processing(
                         job.request_id,
                         source_id=progress.source_id or "",
@@ -153,6 +199,13 @@ class ResearchCoordinator:
                     job.sources_completed[src_id] = ev
                     job.active_source_event = None
                     job.updated_at = ts
+                    if self.logbook is not None:
+                        self.logbook.record(
+                            request_id=job.request_id,
+                            event=progress.event_type,
+                            agent_id="scout_swarm",
+                            detail=progress.error or src_id,
+                        )
                     await self.broadcast(ev)
 
             engine_result = await self.research_engine.run(
@@ -164,13 +217,15 @@ class ResearchCoordinator:
             )
 
             if job.cancel_event.is_set() or engine_result.completion_status == "cancelled":
-                await self._handle_cancelled(job, active_agent)
+                await self._handle_cancelled(job, active_agent, job_sm=job_sm, agent_sm=agent_sm)
                 return
 
             if engine_result.completion_status == "failed":
                 error_msg = _extract_engine_error_message(engine_result.processing_errors)
-                await self._emit_agent(job, "scout_swarm", "error", error_msg)
-                await self._handle_failure(job, error_msg)
+                await self._emit_agent(
+                    job, "scout_swarm", "error", error_msg, agent_sm=agent_sm
+                )
+                await self._handle_failure(job, error_msg, job_sm=job_sm)
                 return
 
             await self._emit_agent(
@@ -178,12 +233,15 @@ class ResearchCoordinator:
                 "scout_swarm",
                 "completed",
                 f"Processed {len(engine_result.sources_processed)} sources",
+                agent_sm=agent_sm,
             )
 
             # Stage 3: Synthesis Agent (Ollama)
             active_agent = "synthesis"
-            job.state = "synthesis_running"
-            await self._emit_agent(job, "synthesis", "running", "Synthesizing findings")
+            self._transition_job(job, job_sm, "synthesis_running", reason="Synthesizing findings")
+            await self._emit_agent(
+                job, "synthesis", "running", "Synthesizing findings", agent_sm=agent_sm
+            )
 
             async def on_synthesis_progress(
                 pct: int,
@@ -204,15 +262,25 @@ class ResearchCoordinator:
             )
 
             if job.cancel_event.is_set():
-                await self._handle_cancelled(job, active_agent)
+                await self._handle_cancelled(job, active_agent, job_sm=job_sm, agent_sm=agent_sm)
                 return
 
-            await self._emit_agent(job, "synthesis", "completed", "Synthesis complete")
+            await self._emit_agent(
+                job, "synthesis", "completed", "Synthesis complete", agent_sm=agent_sm
+            )
 
             # Stage 4: Gatekeeper Agent (Deterministic + Ollama)
             active_agent = "gatekeeper"
-            job.state = "validation_running"
-            await self._emit_agent(job, "gatekeeper", "running", "Validating citations and evidence")
+            self._transition_job(
+                job, job_sm, "validation_running", reason="Validating citations and evidence"
+            )
+            await self._emit_agent(
+                job,
+                "gatekeeper",
+                "running",
+                "Validating citations and evidence",
+                agent_sm=agent_sm,
+            )
             job.validation_status = "running"
             await self.broadcast(
                 make_gatekeeper_validation(
@@ -230,7 +298,7 @@ class ResearchCoordinator:
             )
 
             if job.cancel_event.is_set():
-                await self._handle_cancelled(job, active_agent)
+                await self._handle_cancelled(job, active_agent, job_sm=job_sm, agent_sm=agent_sm)
                 return
 
             job.validation_status = gatekeeper_result.status
@@ -244,8 +312,10 @@ class ResearchCoordinator:
             )
 
             if gatekeeper_result.status == "failed":
-                await self._emit_agent(job, "gatekeeper", "error", gatekeeper_result.notes)
-                await self._handle_failure(job, gatekeeper_result.notes)
+                await self._emit_agent(
+                    job, "gatekeeper", "error", gatekeeper_result.notes, agent_sm=agent_sm
+                )
+                await self._handle_failure(job, gatekeeper_result.notes, job_sm=job_sm)
                 return
 
             await self._emit_agent(
@@ -253,10 +323,11 @@ class ResearchCoordinator:
                 "gatekeeper",
                 "completed",
                 gatekeeper_result.notes,
+                agent_sm=agent_sm,
             )
 
             # Stage 5: Final Completion (passed or flagged)
-            job.state = "completed"
+            self._transition_job(job, job_sm, "completed", reason=gatekeeper_result.status)
             completed_ev = make_research_completed(
                 job.request_id,
                 final_answer=synthesis_result.final_answer,
@@ -268,27 +339,61 @@ class ResearchCoordinator:
             await self.broadcast(completed_ev)
 
         except asyncio.CancelledError:
-            await self._handle_cancelled(job, active_agent)
+            await self._handle_cancelled(job, active_agent, job_sm=job_sm, agent_sm=agent_sm)
         except Exception as exc:
             logger.exception(
                 "Research job failed",
                 extra={"request_id": job.request_id, "stage": active_agent},
             )
             safe_error = _sanitize_error_message(str(exc)) or "Unexpected research pipeline error."
-            await self._emit_agent(job, active_agent, "error", safe_error)
-            await self._handle_failure(job, safe_error)
+            await self._emit_agent(job, active_agent, "error", safe_error, agent_sm=agent_sm)
+            await self._handle_failure(job, safe_error, job_sm=job_sm)
+        finally:
+            if self.logbook is not None:
+                summary = job_sm.summary()
+                summary["agent_anomalies"] = agent_sm.anomaly_count
+                self.logbook.record(
+                    request_id=job.request_id,
+                    event="job_summary",
+                    to_state=job.state,
+                    duration_ms=summary["total_duration_ms"],
+                    valid=(job_sm.anomaly_count == 0 and agent_sm.anomaly_count == 0),
+                    detail=job.error,
+                    metadata=summary,
+                )
 
-    async def _handle_cancelled(self, job: JobRecord, active_agent: AgentId) -> None:
-        job.state = "interrupted"
+    async def _handle_cancelled(
+        self,
+        job: JobRecord,
+        active_agent: AgentId,
+        *,
+        job_sm: JobWorkflowStateMachine | None = None,
+        agent_sm: AgentStateMachine | None = None,
+    ) -> None:
+        if job_sm is not None:
+            self._transition_job(job, job_sm, "interrupted", reason="Stopped by user")
+        else:
+            job.state = "interrupted"
         job.active_source_event = None
-        await self._emit_agent(job, active_agent, "stopped", "Stopped by user")
+        await self._emit_agent(
+            job, active_agent, "stopped", "Stopped by user", agent_sm=agent_sm
+        )
         stopped_ev = make_research_stopped(job.request_id, reason="Stopped by user")
         job.final_event = stopped_ev
         job.updated_at = stopped_ev["payload"]["timestamp"]
         await self.broadcast(stopped_ev)
 
-    async def _handle_failure(self, job: JobRecord, error_message: str) -> None:
-        job.state = "failed"
+    async def _handle_failure(
+        self,
+        job: JobRecord,
+        error_message: str,
+        *,
+        job_sm: JobWorkflowStateMachine | None = None,
+    ) -> None:
+        if job_sm is not None:
+            self._transition_job(job, job_sm, "failed", reason=error_message)
+        else:
+            job.state = "failed"
         job.active_source_event = None
         job.error = error_message
         failed_ev = make_research_failed(job.request_id, error=error_message)
