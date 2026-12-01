@@ -12,22 +12,26 @@ router = APIRouter()
 
 @router.get("/health")
 async def health_check(request: Request) -> JSONResponse:
-    ollama_client = request.app.state.ollama_client
+    settings = request.app.state.settings
+    llm_client = getattr(request.app.state, "llm_client", request.app.state.ollama_client)
     job_manager = request.app.state.job_manager
 
-    ollama_status = await ollama_client.check_health()
-    is_healthy = ollama_status.reachable and ollama_status.model_available
+    llm_status = await llm_client.check_health()
+    is_healthy = llm_status.reachable and llm_status.model_available
 
+    provider_payload = {
+        "reachable": llm_status.reachable,
+        "baseUrl": llm_status.base_url,
+        "model": llm_status.model,
+        "modelAvailable": llm_status.model_available,
+        **({"error": llm_status.error} if llm_status.error else {}),
+    }
     payload = {
         "status": "healthy" if is_healthy else "degraded",
         "service": "dice-backend",
-        "ollama": {
-            "reachable": ollama_status.reachable,
-            "baseUrl": ollama_status.base_url,
-            "model": ollama_status.model,
-            "modelAvailable": ollama_status.model_available,
-            **({"error": ollama_status.error} if ollama_status.error else {}),
-        },
+        "provider": settings.dice_llm_provider,
+        "ollama": provider_payload,
+        **({"bedrock": provider_payload} if settings.dice_llm_provider == "bedrock" else {}),
         "activeJobId": job_manager.active_job_id,
         "timestamp": utc_now_iso(),
     }

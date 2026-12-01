@@ -17,6 +17,7 @@ from app.logging_config import configure_logging
 from app.orchestration.coordinator import ResearchCoordinator
 from app.orchestration.job_manager import JobManager
 from app.orchestration.logbook import WorkflowLogbook
+from app.providers.bedrock import BedrockClient
 from app.providers.ollama import OllamaClient
 
 
@@ -30,12 +31,17 @@ def create_app(
     cfg = settings or get_settings()
     configure_logging(cfg.dice_log_level)
 
-    ollama = ollama_client or OllamaClient(cfg)
+    if ollama_client is not None:
+        llm_client = ollama_client
+    elif cfg.dice_llm_provider == "bedrock":
+        llm_client = BedrockClient(cfg)
+    else:
+        llm_client = OllamaClient(cfg)
     engine = research_engine or build_research_engine_adapter(cfg)
     logbook = WorkflowLogbook(cfg.dice_logbook_path)
     job_manager = JobManager()
-    synthesis_agent = SynthesisAgent(cfg, ollama)
-    gatekeeper_agent = GatekeeperAgent(cfg, ollama)
+    synthesis_agent = SynthesisAgent(cfg, llm_client)
+    gatekeeper_agent = GatekeeperAgent(cfg, llm_client)
     coordinator = ResearchCoordinator(
         settings=cfg,
         research_engine=engine,
@@ -50,7 +56,7 @@ def create_app(
     async def lifespan(app: FastAPI):
         yield
         await job_manager.shutdown()
-        await ollama.close()
+        await llm_client.close()
 
     application = FastAPI(
         title="DICE Backend",
@@ -71,7 +77,8 @@ def create_app(
     )
 
     application.state.settings = cfg
-    application.state.ollama_client = ollama
+    application.state.llm_client = llm_client
+    application.state.ollama_client = llm_client
     application.state.research_engine = engine
     application.state.logbook = logbook
     application.state.job_manager = job_manager

@@ -17,6 +17,8 @@ from app.models.research import (
 @pytest.fixture
 def test_settings() -> Settings:
     return Settings(
+        _env_file=None,
+        dice_llm_provider="ollama",
         ollama_base_url="http://127.0.0.1:11434",
         ollama_model="test-model",
         ollama_timeout_seconds=5.0,
