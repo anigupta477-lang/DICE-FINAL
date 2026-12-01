@@ -1,10 +1,12 @@
 mod backend;
 mod position;
+mod ram_monitor;
 mod shortcuts;
 mod windows;
 
 use backend::{get_backend_status, BackendState};
 use position::{get_orb_position, restore_orb_position, save_orb_position, schedule_orb_position_save, PositionState};
+use ram_monitor::{get_ram_snapshot, RamMonitorState};
 use shortcuts::{get_shortcut_status, init_voice_shortcut, update_voice_shortcut, ShortcutState};
 use tauri::{Manager, WindowEvent};
 use windows::{
@@ -20,6 +22,7 @@ pub fn run() {
         .manage(SidebarState::default())
         .manage(ShortcutState::default())
         .manage(BackendState::default())
+        .manage(RamMonitorState::default())
         .invoke_handler(tauri::generate_handler![
             get_orb_position,
             save_orb_position,
@@ -31,6 +34,7 @@ pub fn run() {
             dispatch_research_command,
             request_state_sync,
             get_backend_status,
+            get_ram_snapshot,
             get_shortcut_status,
             update_voice_shortcut,
         ])

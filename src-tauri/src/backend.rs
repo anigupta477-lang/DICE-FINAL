@@ -38,6 +38,12 @@ pub struct BackendState {
     inner: Mutex<BackendInner>,
 }
 
+pub(crate) fn managed_backend_pid(app: &AppHandle) -> Option<u32> {
+    let state = app.state::<BackendState>();
+    let guard = state.inner.lock().ok()?;
+    guard.child.as_ref().map(|c| c.id())
+}
+
 pub(crate) fn is_backend_reachable_at(addr: SocketAddr) -> bool {
     let Ok(mut stream) = TcpStream::connect_timeout(&addr, CONNECT_TIMEOUT) else {
         return false;
