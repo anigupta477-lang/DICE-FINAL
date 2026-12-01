@@ -60,10 +60,50 @@ describe('parseBackendEvent', () => {
     expect(parsed?.type).toBe('research.submitted');
   });
 
-  it('rejects malformed JSON and unknown event types', () => {
+  it('parses pong and error backend events', () => {
+    const pong = parseBackendEvent(
+      JSON.stringify({
+        type: 'pong',
+        payload: { timestamp: '2026-12-01T12:00:00Z' },
+      }),
+    );
+    expect(pong).toEqual({
+      type: 'pong',
+      payload: { timestamp: '2026-12-01T12:00:00Z' },
+    });
+
+    const err = parseBackendEvent(
+      JSON.stringify({
+        type: 'error',
+        payload: {
+          code: 'INVALID_REQUEST',
+          message: 'Query cannot be empty',
+          requestId: 'req-1',
+          timestamp: '2026-12-01T12:00:01Z',
+        },
+      }),
+    );
+    expect(err).toEqual({
+      type: 'error',
+      payload: {
+        code: 'INVALID_REQUEST',
+        message: 'Query cannot be empty',
+        requestId: 'req-1',
+        timestamp: '2026-12-01T12:00:01Z',
+      },
+    });
+  });
+
+  it('rejects malformed JSON and unknown or invalid payloads', () => {
     expect(parseBackendEvent('{bad json')).toBeNull();
+    expect(parseBackendEvent('null')).toBeNull();
+    expect(parseBackendEvent('123')).toBeNull();
+    expect(parseBackendEvent('"pong"')).toBeNull();
     expect(parseBackendEvent(JSON.stringify({ type: 'unknown.event', payload: {} }))).toBeNull();
     expect(parseBackendEvent(JSON.stringify({ type: 'research.submitted' }))).toBeNull();
+    expect(parseBackendEvent(JSON.stringify({ type: 42, payload: {} }))).toBeNull();
+    expect(parseBackendEvent(JSON.stringify({ type: 'pong', payload: null }))).toBeNull();
+    expect(parseBackendEvent(JSON.stringify({ type: 'error', payload: 'bad' }))).toBeNull();
   });
 });
 
@@ -158,6 +198,96 @@ describe('ResearchClient', () => {
     expect(sockets).toHaveLength(3);
     sockets[2].triggerClose();
     expect(client.getStatus()).toBe('disconnected');
+  });
+
+  it('keeps connect() idempotent when connecting, connected, or reconnecting', () => {
+    const sockets: MockWebSocket[] = [];
+    const client = new ResearchClient({
+      baseReconnectDelayMs: 1000,
+      maxReconnectAttempts: 2,
+      createWebSocket: () => {
+        const ws = new MockWebSocket();
+        sockets.push(ws);
+        return ws;
+      },
+    });
+
+    // Connecting state -> duplicate connect() is a no-op
+    client.connect();
+    expect(client.getStatus()).toBe('connecting');
+    client.connect();
+    expect(sockets).toHaveLength(1);
+
+    // Connected state -> duplicate connect() is a no-op
+    sockets[0].triggerOpen();
+    expect(client.getStatus()).toBe('connected');
+    client.connect();
+    expect(sockets).toHaveLength(1);
+
+    // Reconnecting (waiting for timer) -> duplicate connect() is a no-op
+    sockets[0].triggerClose();
+    expect(client.getStatus()).toBe('reconnecting');
+    client.connect();
+    expect(sockets).toHaveLength(1);
+
+    // Reconnecting (timer fired, socket in flight) -> duplicate connect() is a no-op
+    vi.advanceTimersByTime(1000);
+    expect(sockets).toHaveLength(2);
+    expect(client.getStatus()).toBe('reconnecting');
+    client.connect();
+    expect(sockets).toHaveLength(2);
+  });
+
+  it('sets Backend unavailable error when reconnect attempts are exhausted', () => {
+    const sockets: MockWebSocket[] = [];
+    const statusUpdates: Array<{ status: ConnectionStatus; error: string | null }> = [];
+    const client = new ResearchClient({
+      baseReconnectDelayMs: 500,
+      maxReconnectAttempts: 1,
+      createWebSocket: () => {
+        const ws = new MockWebSocket();
+        sockets.push(ws);
+        return ws;
+      },
+    });
+    client.onStatusChange((status, error) => {
+      statusUpdates.push({ status, error });
+    });
+
+    client.connect();
+    sockets[0].triggerClose();
+    expect(client.getStatus()).toBe('reconnecting');
+
+    vi.advanceTimersByTime(500);
+    expect(sockets).toHaveLength(2);
+    sockets[1].triggerClose();
+
+    expect(client.getStatus()).toBe('disconnected');
+    expect(statusUpdates[statusUpdates.length - 1]).toEqual({
+      status: 'disconnected',
+      error: 'Backend unavailable',
+    });
+  });
+
+  it('serializes ping command when connected and returns false when disconnected', () => {
+    const sockets: MockWebSocket[] = [];
+    const client = new ResearchClient({
+      createWebSocket: () => {
+        const ws = new MockWebSocket();
+        sockets.push(ws);
+        return ws;
+      },
+    });
+
+    expect(client.ping()).toBe(false);
+
+    client.connect();
+    expect(client.ping()).toBe(false);
+
+    sockets[0].triggerOpen();
+    expect(client.ping()).toBe(true);
+    expect(sockets[0].sent).toHaveLength(1);
+    expect(JSON.parse(sockets[0].sent[0])).toEqual({ type: 'ping' });
   });
 });
 
