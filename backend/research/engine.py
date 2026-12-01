@@ -7,8 +7,6 @@ import inspect
 from collections.abc import Awaitable, Callable
 from datetime import datetime, timezone
 
-import httpx
-
 from research.browser import ResearchBrowserSession
 from research.config import ResearchConfig
 from research.discovery import discover_sources
@@ -147,14 +145,7 @@ async def run_research(
     total = len(discovered)
 
     try:
-        async with (
-            ResearchBrowserSession(cfg) as browser_session,
-            httpx.AsyncClient(
-                timeout=5.0,
-                follow_redirects=False,
-                headers={"User-Agent": "DICE-Research"},
-            ) as robots_client,
-        ):
+        async with ResearchBrowserSession(cfg) as browser_session:
             for idx, src in enumerate(discovered, start=1):
                 if cancel_event is not None and cancel_event.is_set():
                     return ResearchEngineResult(
@@ -184,7 +175,9 @@ async def run_research(
 
                 try:
                     if cfg.respect_robots:
-                        allowed = await check_robots_allowed(src.url, client=robots_client)
+                        allowed = await check_robots_allowed(
+                            src.url, allow_private=cfg.allow_private_urls
+                        )
                         if not allowed:
                             raise ResearchEngineStageError("ROBOTS_DENIED")
 

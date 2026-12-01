@@ -3,7 +3,16 @@
 from __future__ import annotations
 
 from pydantic import Field, SecretStr, field_validator
-from pydantic_settings import BaseSettings, SettingsConfigDict
+from pydantic_settings import (
+    BaseSettings,
+    PydanticBaseSettingsSource,
+    SettingsConfigDict,
+)
+
+# Security settings that only code can change, never the environment or a .env file.
+_CODE_ONLY_FIELDS = frozenset(
+    {"allow_private_urls", "max_redirects", "max_response_bytes", "max_page_bytes"}
+)
 
 
 class ResearchConfig(BaseSettings):
@@ -31,7 +40,39 @@ class ResearchConfig(BaseSettings):
         default=5, alias="DICE_RESEARCH_PASSAGES_PER_SOURCE"
     )
     respect_robots: bool = Field(default=True, alias="DICE_RESEARCH_RESPECT_ROBOTS")
+    # Test-only: lets the engine reach loopback and private addresses.
     allow_private_urls: bool = False
+    max_redirects: int = Field(default=5, ge=0, le=20)
+    # Decoded size of one HTML document.
+    max_response_bytes: int = Field(default=10 * 1024 * 1024, ge=1)
+    # Bytes received from the network for one top-level navigation.
+    max_page_bytes: int = Field(default=100 * 1024 * 1024, ge=1)
+
+    @classmethod
+    def settings_customise_sources(
+        cls,
+        settings_cls: type[BaseSettings],
+        init_settings: PydanticBaseSettingsSource,
+        env_settings: PydanticBaseSettingsSource,
+        dotenv_settings: PydanticBaseSettingsSource,
+        file_secret_settings: PydanticBaseSettingsSource,
+    ) -> tuple[PydanticBaseSettingsSource, ...]:
+        def without_code_only(source: PydanticBaseSettingsSource):
+            def load() -> dict[str, object]:
+                return {
+                    key: value
+                    for key, value in source().items()
+                    if key.lower() not in _CODE_ONLY_FIELDS
+                }
+
+            return load
+
+        return (
+            init_settings,
+            without_code_only(env_settings),
+            without_code_only(dotenv_settings),
+            without_code_only(file_secret_settings),
+        )
 
     @field_validator("tavily_api_key", mode="before")
     @classmethod
