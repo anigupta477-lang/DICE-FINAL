@@ -46,7 +46,7 @@ Hackathon teams move fast, which often results in inconsistent Git commit histor
 - `backend/app/tests/test_models_and_events.py`
 - `backend/research/models.py`
 
-**ML Frameworks:** FastAPI, Pydantic, React, Starlette, Uvicorn, Vite
+**ML Frameworks:** FastAPI, Pydantic, Starlette, Uvicorn
 <!-- whackiest:section:model-architecture:end -->
 
 <!-- whackiest:section:datasets:start -->
@@ -63,7 +63,7 @@ Model quality is validated through the repository's evaluation and test workflow
 **Run validation suite:**
 
 ```bash
-npm test
+pytest -v
 ```
 <!-- whackiest:section:evaluation:end -->
 
@@ -72,8 +72,8 @@ npm test
 
 | Layer | Technologies |
 | --- | --- |
-| **Languages** | Python (97 files), TypeScript (45 files), Rust (9 files), YAML (6 files), CSS (4 files) |
-| **Frameworks** | FastAPI, Pydantic, React, Starlette, Uvicorn, Vite |
+| **Languages** | Python (97 files), Rust (17 files), YAML (6 files), SQL (1 file) |
+| **Frameworks** | FastAPI, Pydantic, Starlette, Uvicorn |
 | **Libraries** | pytest |
 | **Tooling & CI** | GitHub Actions, pre-commit, Git Hooks |
 <!-- whackiest:section:tech-stack:end -->
@@ -85,7 +85,6 @@ npm test
 
 ```bash
 pip install -e .
-npm install
 ```
 
 ### Configuration & Environment Variables
@@ -100,14 +99,12 @@ npm install
 
 ```bash
 whackiest --help
-npm run dev
-npm run build
 ```
 
 ### Verification & Tests
 
 ```bash
-npm test
+pytest -v
 ```
 <!-- whackiest:section:setup-usage:end -->
 
@@ -139,6 +136,11 @@ DICE-FINAL/
 │   ├── requirements-server.txt
 │   ├── requirements.txt
 │   └── research/
+├── desktop/
+│   ├── Cargo.lock
+│   ├── Cargo.toml
+│   ├── src/
+│   └── tests/
 ├── docs/
 │   ├── BACKEND_AUDIT.md
 │   ├── BACKEND_CONTRACT.md
@@ -154,26 +156,20 @@ DICE-FINAL/
 │   ├── browser_sidecar.py
 │   ├── requirements.txt
 │   └── tests/
-├── src/
-│   ├── App.tsx
-│   ├── components/
-│   ├── hooks/
-│   ├── main.tsx
-│   ├── services/
-│   ├── styles/
-│   └── types/
-├── src-tauri/
-│   ├── Cargo.lock
-│   ├── Cargo.toml
-│   ├── Entitlements.plist
-│   ├── Info.plist
-│   ├── build.rs
-│   ├── capabilities/
-└── ...
+├── supabase/
+│   └── migrations/
+├── tests/
+│   ├── __init__.py
+│   ├── test_cli_and_integration.py
+│   ├── test_commit_classifier.py
+│   └── test_readme_generator.py
+├── whackiest/
+│   ├── __init__.py
+│   ├── __main__.py
 └── ...
 ```
 
-**Key files:** `pyproject.toml`, `package.json`, `action.yml`, `.pre-commit-hooks.yaml`, `.github/workflows/ci.yml`, `.github/workflows/deploy-render.yml`, `.github/workflows/whackiest-readme.yml`, `hooks/commit-msg`, `hooks/pre-commit`, `hooks/prepare-commit-msg`
+**Key files:** `pyproject.toml`, `action.yml`, `.pre-commit-hooks.yaml`, `.github/workflows/ci.yml`, `.github/workflows/deploy-render.yml`, `.github/workflows/whackiest-readme.yml`, `hooks/commit-msg`, `hooks/pre-commit`, `hooks/prepare-commit-msg`, `backend/app/tests/test_models_and_events.py`
 <!-- whackiest:section:project-structure:end -->
 
 <!-- whackiest:section:recent-activity:start -->
