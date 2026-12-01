@@ -398,3 +398,80 @@ async def test_stop_during_next_source_open_is_not_lost(tmp_path: Path) -> None:
     await _finishes(task)
     assert job.state == "cancelled"
     assert _terminals(events) == ["research.cancelled"]
+
+
+async def test_emit_agent_rejects_invalid_transitions_and_order_regressions(tmp_path: Path) -> None:
+    coord, events = _make(tmp_path, _Engine())
+    job = JobRecord(request_id="r-agent", query="q")
+
+    # Without registered AgentStateMachine (fallback validation)
+    assert await coord._emit_agent(job, "scout_swarm", "completed") is False
+    assert job.agent_statuses == {}
+    assert events == []
+
+    assert await coord._emit_agent(job, "scout_swarm", "running") is True
+    assert await coord._emit_agent(job, "scout_swarm", "completed") is True
+    events.clear()
+
+    # Terminal -> running rejected
+    assert await coord._emit_agent(job, "scout_swarm", "running") is False
+    assert job.agent_statuses["scout_swarm"]["payload"]["status"] == "completed"
+    assert events == []
+
+    # With registered AgentStateMachine: stage-order regression rejected
+    sm = AgentStateMachine(request_id="r-order")
+    job2 = JobRecord(request_id="r-order", query="q")
+    coord._agent_sms[job2.request_id] = sm
+    assert await coord._emit_agent(job2, "gatekeeper", "running") is True
+    events.clear()
+    assert await coord._emit_agent(job2, "scout_swarm", "running") is False
+    assert sm.states["scout_swarm"] == "idle"
+    assert sm.anomaly_count == 1
+    assert "scout_swarm" not in job2.agent_statuses
+    assert events == []
+
+
+async def test_coordinator_run_tracks_agent_sm_and_cleans_up(tmp_path: Path) -> None:
+    coord, events = _make(tmp_path, _Engine())
+    job = JobRecord(request_id="r-happy", query="q")
+    task = asyncio.create_task(coord.run(job))
+    await _wait_state(job, "reviewing")
+    assert "r-happy" in coord._agent_sms
+    assert coord._agent_sms["r-happy"].states["scout_swarm"] == "completed"
+
+    assert await coord.handle_next_source(job) is None
+    assert await coord.handle_next_source(job) is None
+    await asyncio.wait_for(task, 5)
+    assert job.state == "completed"
+    assert "r-happy" not in coord._agent_sms
+
+    agent_events = [
+        (e["payload"]["agentId"], e["payload"]["status"])
+        for e in events
+        if e["type"] == "agent.status"
+    ]
+    assert ("scout_swarm", "running") in agent_events
+    assert ("scout_swarm", "completed") in agent_events
+    assert ("gatekeeper", "running") in agent_events
+    assert ("gatekeeper", "completed") in agent_events
+
+
+async def test_post_discovery_browser_failure_does_not_error_completed_scout(tmp_path: Path) -> None:
+    engine = _Engine()
+
+    async def fail_browser():
+        raise RuntimeError("browser launch failed")
+
+    engine.open_browser_session = fail_browser  # type: ignore[method-assign]
+    coord, events = _make(tmp_path, engine)
+    job = JobRecord(request_id="r-browser-fail", query="q")
+    await asyncio.wait_for(coord.run(job), 5)
+
+    assert job.state == "failed"
+    assert "r-browser-fail" not in coord._agent_sms
+    scout_statuses = [
+        e["payload"]["status"]
+        for e in events
+        if e["type"] == "agent.status" and e["payload"]["agentId"] == "scout_swarm"
+    ]
+    assert scout_statuses == ["running", "completed"]

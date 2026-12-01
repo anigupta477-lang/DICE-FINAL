@@ -43,7 +43,10 @@ from app.models.events import (
 from app.models.jobs import JobRecord
 from app.models.research import CitationItem, HighlightItem, NoteItem, SourceItem
 from app.orchestration.lifecycle import (
+    ALLOWED_AGENT_TRANSITIONS,
     ALLOWED_JOB_TRANSITIONS,
+    PIPELINE_AGENT_ORDER,
+    AgentStateMachine,
     InvalidTransitionError,
     JobWorkflowStateMachine,
 )
@@ -97,6 +100,7 @@ class ResearchCoordinator:
         self.logbook = logbook
         self._remote_browser_factory = remote_browser_factory
         self._job_sms: dict[str, JobWorkflowStateMachine] = {}
+        self._agent_sms: dict[str, AgentStateMachine] = {}
 
     def _persist(self, job: JobRecord) -> None:
         try:
@@ -146,11 +150,62 @@ class ResearchCoordinator:
         agent_id: AgentId,
         status: AgentStatus,
         detail: str | None = None,
-    ) -> None:
+        *,
+        agent_sm: AgentStateMachine | None = None,
+    ) -> bool:
+        """Validate, record, and broadcast an agent status transition. Return False if rejected."""
+        sm = agent_sm or self._agent_sms.get(job.request_id)
+        from_status: AgentStatus = "idle"
+        if sm is not None:
+            from_status = sm.states[agent_id]
+        else:
+            prior_event = job.agent_statuses.get(agent_id)
+            if prior_event is not None:
+                from_status = prior_event["payload"]["status"]
+
+        try:
+            if sm is not None:
+                sm.transition(agent_id, status, detail=detail)
+            else:
+                if status not in ALLOWED_AGENT_TRANSITIONS.get(from_status, frozenset()):
+                    raise InvalidTransitionError(
+                        f"Invalid agent transition {agent_id}: {from_status} -> {status}",
+                        from_state=from_status,
+                        to_state=status,
+                    )
+                if status == "running":
+                    highest_stage = max(
+                        (
+                            PIPELINE_AGENT_ORDER[aid]
+                            for aid, ev in job.agent_statuses.items()
+                            if aid in PIPELINE_AGENT_ORDER
+                            and ev["payload"]["status"] != "idle"
+                        ),
+                        default=-1,
+                    )
+                    if PIPELINE_AGENT_ORDER[agent_id] < highest_stage:
+                        raise InvalidTransitionError(
+                            f"Agent {agent_id} cannot start after higher pipeline stage",
+                            from_state=from_status,
+                            to_state=status,
+                        )
+        except InvalidTransitionError:
+            logger.warning(
+                "Agent transition rejected",
+                extra={
+                    "request_id": job.request_id,
+                    "agent_id": agent_id,
+                    "from_status": from_status,
+                    "to_status": status,
+                },
+            )
+            return False
+
         event = make_agent_status(job.request_id, agent_id, status, detail=detail)
         job.agent_statuses[agent_id] = event
         job.updated_at = event["payload"]["timestamp"]
         await self.broadcast(event)
+        return True
 
     async def _close_browser(self, job: JobRecord) -> None:
         session = job.browser_session
@@ -257,6 +312,8 @@ class ResearchCoordinator:
             logbook=self.logbook,
         )
         self._job_sms[job.request_id] = job_sm
+        agent_sm = AgentStateMachine(request_id=job.request_id, logbook=self.logbook)
+        self._agent_sms[job.request_id] = agent_sm
         if self.logbook is not None:
             self.logbook.record(
                 request_id=job.request_id,
@@ -366,12 +423,14 @@ class ResearchCoordinator:
         except Exception as exc:
             logger.exception("Research session failed", extra={"request_id": job.request_id})
             safe_error = _sanitize_error_message(str(exc)) or _DEFAULT_ENGINE_ERROR
-            await self._emit_agent(job, "scout_swarm", "error", safe_error)
+            if agent_sm.states["scout_swarm"] in ("idle", "running", "waiting"):
+                await self._emit_agent(job, "scout_swarm", "error", safe_error)
             await self._handle_failure(job, safe_error, job_sm=job_sm)
         finally:
             await self._close_browser(job)
             job.done_event.set()
             self._job_sms.pop(job.request_id, None)
+            self._agent_sms.pop(job.request_id, None)
             if self.logbook is not None:
                 summary = job_sm.summary()
                 self.logbook.record(
