@@ -54,7 +54,12 @@ def test_health_returns_503_when_model_missing_or_unset(test_settings: Settings)
             assert body["ollama"]["reachable"] is True
             assert body["ollama"]["modelAvailable"] is False
 
-    unset_settings = Settings(ollama_model="", dice_research_engine_mode="mock")
+    unset_settings = Settings(
+        _env_file=None,
+        dice_llm_provider="ollama",
+        ollama_model="",
+        dice_research_engine_mode="mock",
+    )
     app_unset = create_app(settings=unset_settings)
     with TestClient(app_unset) as client:
         resp = client.get("/health")

@@ -25,6 +25,7 @@ class Settings(BaseSettings):
     dice_logbook_path: str = "logs/workflow_logbook.jsonl"
     dice_research_engine_mode: Literal["real", "mock"] = "real"
     dice_research_engine_module: str = "research:run_research"
+    dice_llm_provider: Literal["ollama", "bedrock"] = "ollama"
 
     ollama_base_url: str = "http://127.0.0.1:11434"
     ollama_model: str = ""
@@ -35,6 +36,18 @@ class Settings(BaseSettings):
     ollama_temperature: float = Field(default=0.2, ge=0.0, le=2.0)
     ollama_think: bool = False
     ollama_max_retries: int = Field(default=1, ge=0, le=5)
+
+    aws_region: str = "us-east-1"
+    aws_profile: str = ""
+    aws_access_key_id: str = ""
+    aws_secret_access_key: str = ""
+    aws_session_token: str = ""
+    bedrock_model: str = "us.amazon.nova-micro-v1:0"
+    bedrock_synthesis_model: str = ""
+    bedrock_gatekeeper_model: str = ""
+    bedrock_max_tokens: int = Field(default=2048, ge=256, le=8192)
+    bedrock_temperature: float = Field(default=0.2, ge=0.0, le=1.0)
+    bedrock_timeout_seconds: float = Field(default=60.0, gt=0)
 
     @field_validator("dice_max_sources", mode="before")
     @classmethod
@@ -50,11 +63,15 @@ class Settings(BaseSettings):
     @property
     def effective_synthesis_model(self) -> str:
         """Model used by the Synthesis Agent."""
+        if self.dice_llm_provider == "bedrock":
+            return self.bedrock_synthesis_model.strip() or self.bedrock_model.strip()
         return self.ollama_synthesis_model.strip() or self.ollama_model.strip()
 
     @property
     def effective_gatekeeper_model(self) -> str:
         """Model used by the Gatekeeper Agent."""
+        if self.dice_llm_provider == "bedrock":
+            return self.bedrock_gatekeeper_model.strip() or self.bedrock_model.strip()
         return self.ollama_gatekeeper_model.strip() or self.ollama_model.strip()
 
 
