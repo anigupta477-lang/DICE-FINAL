@@ -10,6 +10,8 @@ from fastapi.middleware.cors import CORSMiddleware
 from app.adapters.research_engine import ResearchEngineAdapter, build_research_engine_adapter
 from app.agents.gatekeeper.agent import GatekeeperAgent
 from app.api.health import router as health_router
+from app.api.origins import ALLOWED_ORIGINS
+from app.api.sessions import router as sessions_router
 from app.api.voice import router as voice_router
 from app.api.websocket import router as websocket_router
 from app.config import Settings, get_settings
@@ -74,12 +76,7 @@ def create_app(
     )
     application.add_middleware(
         CORSMiddleware,
-        allow_origins=[
-            "http://localhost:1420",
-            "http://127.0.0.1:1420",
-            "tauri://localhost",
-            "http://tauri.localhost",
-        ],
+        allow_origins=ALLOWED_ORIGINS,
         allow_credentials=True,
         allow_methods=["*"],
         allow_headers=["*"],
@@ -93,9 +90,11 @@ def create_app(
     application.state.research_engine = engine
     application.state.logbook = logbook
     application.state.job_manager = job_manager
+    application.state.session_store = session_store
 
     application.include_router(health_router)
     application.include_router(voice_router)
+    application.include_router(sessions_router)
     application.include_router(websocket_router)
 
     return application
