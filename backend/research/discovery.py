@@ -145,7 +145,11 @@ async def discover_sources(
         if not isinstance(raw_url, str) or not raw_url.strip():
             continue
 
-        is_valid, _ = validate_url(raw_url, allow_private=config.allow_private_urls)
+        # Pre-filter only: an unresolvable candidate stays listed and is denied
+        # when it is fetched.
+        is_valid, _ = validate_url(
+            raw_url, allow_private=config.allow_private_urls, fail_closed_dns=False
+        )
         if not is_valid:
             continue
 
