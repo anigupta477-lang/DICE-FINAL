@@ -40,7 +40,11 @@ from app.models.events import (
 )
 from app.models.jobs import JobRecord
 from app.models.research import CitationItem, HighlightItem, NoteItem, SourceItem
-from app.orchestration.lifecycle import JobWorkflowStateMachine
+from app.orchestration.lifecycle import (
+    ALLOWED_JOB_TRANSITIONS,
+    InvalidTransitionError,
+    JobWorkflowStateMachine,
+)
 from app.orchestration.logbook import WorkflowLogbook
 from app.storage.session_store import SessionStore
 
@@ -106,12 +110,31 @@ class ResearchCoordinator:
         next_state: ResearchState,
         *,
         reason: str | None = None,
-    ) -> None:
+    ) -> bool:
+        """Validate, then apply a job transition. Return False (nothing mutated) if rejected."""
+        sm = job_sm or self._job_sms.get(job.request_id)
+        try:
+            if sm is not None:
+                sm.transition(next_state, reason=reason)
+            elif next_state not in ALLOWED_JOB_TRANSITIONS.get(job.state, frozenset()):
+                raise InvalidTransitionError(
+                    f"Invalid job transition {job.state} -> {next_state}",
+                    from_state=job.state,
+                    to_state=next_state,
+                )
+        except InvalidTransitionError:
+            logger.warning(
+                "Job transition rejected",
+                extra={
+                    "request_id": job.request_id,
+                    "from_state": job.state,
+                    "to_state": next_state,
+                },
+            )
+            return False
         job.state = next_state
         job.updated_at = utc_now_iso()
-        sm = job_sm or self._job_sms.get(job.request_id)
-        if sm is not None:
-            sm.transition(next_state, reason=reason)
+        return True
 
     async def _emit_agent(
         self,
@@ -147,10 +170,11 @@ class ResearchCoordinator:
 
     async def _open_source_at(self, job: JobRecord, index: int) -> None:
         src = job.sources[index]
+        if not self._transition_job(job, None, "reviewing", reason=f"Reviewing {src.id}"):
+            return
         src.status = "reviewing"
         src.error = None
         job.active_source_id = src.id
-        self._transition_job(job, None, "reviewing", reason=f"Reviewing {src.id}")
         self._persist(job)
 
         await self.broadcast(
@@ -243,8 +267,11 @@ class ResearchCoordinator:
             )
 
         try:
-            if job.state != "discovering":
-                self._transition_job(job, job_sm, "discovering", reason="Discovering sources")
+            if job.state != "discovering" and not self._transition_job(
+                job, job_sm, "discovering", reason="Discovering sources"
+            ):
+                await self._handle_failure(job, "Invalid job state at start.", job_sm=job_sm)
+                return
             self._persist(job)
             await self._emit_agent(job, "scout_swarm", "running", "Discovering sources")
 
@@ -277,12 +304,14 @@ class ResearchCoordinator:
                 for idx, src in enumerate(capped, start=1)
             ]
 
-            self._transition_job(
+            if not self._transition_job(
                 job,
                 job_sm,
                 "awaiting_review",
                 reason=f"Discovered {len(job.sources)} sources",
-            )
+            ):
+                await self._handle_failure(job, "Invalid job state after discovery.", job_sm=job_sm)
+                return
             self._persist(job)
 
             await self._emit_agent(
@@ -309,6 +338,10 @@ class ResearchCoordinator:
                     await self._handle_cancelled(job, job_sm=job_sm, reason="Stopped by user")
                     return
                 await self._open_source_at(job, 0)
+                if job.cancel_event.is_set():
+                    # Stop arrived while the source was opening (command_lock was held).
+                    await self._handle_cancelled(job, job_sm=job_sm, reason="Stopped by user")
+                    return
 
             # Park until interactive commands complete or cancel the session
             await job.done_event.wait()
@@ -577,6 +610,12 @@ class ResearchCoordinator:
                 await self._open_source_at(job, next_idx)
             except EngineCancelledError:
                 await self._handle_cancelled(job, reason="Stopped by user")
+                return
+            if job.cancel_event.is_set():
+                await self._handle_cancelled(job, reason="Stopped by user")
+            return
+
+        if job.state in ("completed", "failed", "cancelled"):
             return
 
         # All sources reviewed/skipped/failed -> close browser, run deterministic Gatekeeper
@@ -615,7 +654,9 @@ class ResearchCoordinator:
             validation.validation_notes,
         )
 
-        self._transition_job(job, None, "completed", reason=validation.validation_status)
+        if not self._transition_job(job, None, "completed", reason=validation.validation_status):
+            job.done_event.set()
+            return
         self._persist(job)
 
         completed_ev = make_research_completed(
@@ -656,7 +697,9 @@ class ResearchCoordinator:
         if job.state in ("completed", "failed", "cancelled"):
             job.done_event.set()
             return
-        self._transition_job(job, job_sm, "cancelled", reason=reason)
+        if not self._transition_job(job, job_sm, "cancelled", reason=reason):
+            job.done_event.set()
+            return
         job.active_source_id = None
         await self._close_browser(job)
         self._persist(job)
@@ -676,7 +719,9 @@ class ResearchCoordinator:
         if job.state in ("completed", "failed", "cancelled"):
             job.done_event.set()
             return
-        self._transition_job(job, job_sm, "failed", reason=error_message)
+        if not self._transition_job(job, job_sm, "failed", reason=error_message):
+            job.done_event.set()
+            return
         job.active_source_id = None
         job.error = error_message
         await self._close_browser(job)
