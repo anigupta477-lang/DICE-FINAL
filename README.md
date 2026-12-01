@@ -22,6 +22,7 @@ Hackathon teams move fast, which often results in inconsistent Git commit histor
 - Automated Git hooks (`commit-msg` (`hooks/commit-msg`), `pre-commit` (`hooks/pre-commit`), `prepare-commit-msg` (`hooks/prepare-commit-msg`))
 - Automated GitHub Actions workflows for CI and documentation
 - Command-line interface supporting `whackiest`, `install`, `classify`, `validate`, `readme`, `categories`
+- Modular UI components (1 components)
 - Inspect staged changes (`git diff --cached`) across file paths, extensions, and code-level signals.
 - Detect ambiguous or multi-category diffs, show alternative categories, and recommend splitting unrelated changes when appropriate.
 - Support optional LLM refinement when an API key is configured, with a fast deterministic fallback that works completely offline.
@@ -38,16 +39,8 @@ npm install
 
 ### Configuration & Environment Variables
 
-- `TAURI_DEV_HOST`
-- `WHACKIEST_NO_LLM`
-- `WHACKIEST_LLM_PROVIDER`
-- `WHACKIEST_LLM_MODEL`
-- `WHACKIEST_LLM_BASE_URL`
-- `WHACKIEST_LLM_API_KEY`
-- `OPENAI_API_KEY`
-- `GEMINI_API_KEY`
-- `ANTHROPIC_API_KEY`
 - `WHACKIEST_NON_INTERACTIVE`
+- `WHACKIEST_NO_LLM`
 
 ### Running the Project
 
@@ -110,18 +103,18 @@ npm test
 
 | Layer | Technologies |
 | --- | --- |
-| **Languages** | Python (19 files), TypeScript (6 files), Rust (6 files), YAML (4 files), HTML (1 file) |
+| **Languages** | Python (19 files), TypeScript (11 files), Rust (6 files), YAML (4 files), CSS (2 files) |
 | **Frameworks** | React, Vite |
 | **Tooling & CI** | GitHub Actions, pre-commit, Git Hooks |
 
-**Core modules & configuration:** `pyproject.toml`, `package.json`, `action.yml`, `.pre-commit-hooks.yaml`, `.github/workflows/ci.yml`, `.github/workflows/whackiest-readme.yml`, `hooks/commit-msg`, `hooks/pre-commit`, `hooks/prepare-commit-msg`, `src/services/researchClient.ts`
+**Core modules & configuration:** `pyproject.toml`, `package.json`, `action.yml`, `.pre-commit-hooks.yaml`, `.github/workflows/ci.yml`, `.github/workflows/whackiest-readme.yml`, `hooks/commit-msg`, `hooks/pre-commit`, `hooks/prepare-commit-msg`, `src/services/researchClient.test.ts`
 <!-- whackiest:section:architecture:end -->
 
 <!-- whackiest:section:project-structure:start -->
 ## Project Structure
 
 ```text
-DICE 2/
+DICE-FINAL/
 ├── .github/
 │   └── workflows/
 ├── hooks/
@@ -129,8 +122,12 @@ DICE 2/
 │   ├── pre-commit
 │   └── prepare-commit-msg
 ├── src/
+│   ├── App.tsx
+│   ├── components/
 │   ├── hooks/
+│   ├── main.tsx
 │   ├── services/
+│   ├── styles/
 │   └── types/
 ├── src-tauri/
 │   ├── Cargo.lock
@@ -156,17 +153,21 @@ DICE 2/
 │   └── readme_generator/
 ├── .gitignore
 ├── .pre-commit-hooks.yaml
+├── .whackiest.json
 ├── PROBLEM_STATEMENT.md
-├── README.md
-├── action.yml
-├── index.html
-├── package-lock.json
-├── package.json
 └── ...
 ```
 
-**Key files:** `pyproject.toml`, `package.json`, `action.yml`, `.pre-commit-hooks.yaml`, `.github/workflows/ci.yml`, `.github/workflows/whackiest-readme.yml`, `hooks/commit-msg`, `hooks/pre-commit`, `hooks/prepare-commit-msg`, `src/services/researchClient.ts`
+**Key files:** `pyproject.toml`, `package.json`, `action.yml`, `.pre-commit-hooks.yaml`, `.github/workflows/ci.yml`, `.github/workflows/whackiest-readme.yml`, `hooks/commit-msg`, `hooks/pre-commit`, `hooks/prepare-commit-msg`, `src/services/researchClient.test.ts`
 <!-- whackiest:section:project-structure:end -->
+
+<!-- whackiest:section:recent-activity:start -->
+## Recent Development Highlights
+
+Recent changes classified with wHACKiest commit prefixes:
+
+- **`whack`**: add wHACKiest commit classifier, personalized README generator, and frontend MVP
+<!-- whackiest:section:recent-activity:end -->
 
 ## Development
 
