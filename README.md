@@ -1,36 +1,86 @@
 <!-- whackiest:header:start -->
 # whackiest
 
-![Category](https://img.shields.io/badge/category-Developer%20Tool-d97706) ![Language](https://img.shields.io/badge/language-Python-3776ab) ![GitHub Actions](https://img.shields.io/badge/CI-GitHub%20Actions-2088ff) ![Git Hooks](https://img.shields.io/badge/hooks-enabled-10b981)
+![Category](https://img.shields.io/badge/category-AI%20/%20Machine%20Learning-7c3aed) ![Language](https://img.shields.io/badge/language-Python-3776ab) ![GitHub Actions](https://img.shields.io/badge/CI-GitHub%20Actions-2088ff) ![Git Hooks](https://img.shields.io/badge/hooks-enabled-10b981)
 
 > Intelligent commit classification via Git hooks and personalized README generation for wHACKiest Brownie Challenge 1.
 <!-- whackiest:header:end -->
 
 <!-- whackiest:section:overview:start -->
-## Overview & Purpose
+## Overview & Problem Statement
 
 Intelligent commit classification via Git hooks and personalized README generation for wHACKiest Brownie Challenge 1.
 
 Hackathon teams move fast, which often results in inconsistent Git commit histories (`"fix"`, `"wip"`, `"final2"`) and generic or outdated `README.md` documentation that fails to explain what the project actually does.
 
 **wHACKiest — Brownie Challenge 1** solves both problems with an automated, zero-friction developer workflow consisting of two tightly integrated components:
-<!-- whackiest:section:overview:end -->
 
-<!-- whackiest:section:capabilities:start -->
-## Key Capabilities
+**Core objectives:**
 
-- Automated Git hooks (`commit-msg` (`hooks/commit-msg`), `pre-commit` (`hooks/pre-commit`), `prepare-commit-msg` (`hooks/prepare-commit-msg`))
-- Automated GitHub Actions workflows for CI and documentation
-- Command-line interface supporting `whackiest`, `install`, `classify`, `validate`, `readme`, `categories`
-- Modular UI components (5 components)
 - Inspect staged changes (`git diff --cached`) across file paths, extensions, and code-level signals.
 - Detect ambiguous or multi-category diffs, show alternative categories, and recommend splitting unrelated changes when appropriate.
 - Support optional LLM refinement when an API key is configured, with a fast deterministic fallback that works completely offline.
 - Enforce `<prefix>: <description>` formatting through `pre-commit`, `prepare-commit-msg`, and `commit-msg` hooks.
-<!-- whackiest:section:capabilities:end -->
+<!-- whackiest:section:overview:end -->
 
-<!-- whackiest:section:installation:start -->
-## Installation
+<!-- whackiest:section:model-architecture:start -->
+## Model Architecture & Pipeline
+
+**Detected model definitions & artifacts:**
+
+- `SubmitResearchPayload` (`backend/app/models/events.py`)
+- `RequestIdPayload` (`backend/app/models/events.py`)
+- `PingPayload` (`backend/app/models/events.py`)
+- `SubmitResearchCommand` (`backend/app/models/events.py`)
+- `StopResearchCommand` (`backend/app/models/events.py`)
+- `ResumeResearchCommand` (`backend/app/models/events.py`)
+- `PingCommand` (`backend/app/models/events.py`)
+- `DiscoveredSource` (`backend/app/models/research.py`)
+- `ProcessedSource` (`backend/app/models/research.py`)
+- `EvidenceItem` (`backend/app/models/research.py`)
+- `CitationMetadata` (`backend/app/models/research.py`)
+- `ProcessingError` (`backend/app/models/research.py`)
+
+**Training, inference & experimentation scripts:**
+
+- `backend/app/tests/test_models_and_events.py`
+
+**ML Frameworks:** FastAPI, Pydantic, React, Vite
+<!-- whackiest:section:model-architecture:end -->
+
+<!-- whackiest:section:datasets:start -->
+## Datasets & Preprocessing
+
+Data ingestion and preprocessing are integrated into the training pipeline (`backend/app/tests/test_models_and_events.py`).
+<!-- whackiest:section:datasets:end -->
+
+<!-- whackiest:section:evaluation:start -->
+## Evaluation Metrics & Validation
+
+Model quality is validated through the repository's evaluation and test workflows.
+
+**Run validation suite:**
+
+```bash
+npm test
+```
+<!-- whackiest:section:evaluation:end -->
+
+<!-- whackiest:section:tech-stack:start -->
+## Tech Stack
+
+| Layer | Technologies |
+| --- | --- |
+| **Languages** | Python (51 files), TypeScript (15 files), Rust (6 files), YAML (4 files), CSS (3 files) |
+| **Frameworks** | FastAPI, Pydantic, React, Vite |
+| **Libraries** | pytest |
+| **Tooling & CI** | GitHub Actions, pre-commit, Git Hooks |
+<!-- whackiest:section:tech-stack:end -->
+
+<!-- whackiest:section:setup-usage:start -->
+## Setup & Usage
+
+### Installation
 
 ```bash
 pip install -e .
@@ -55,60 +105,19 @@ npm run build
 ```bash
 npm test
 ```
-<!-- whackiest:section:installation:end -->
+<!-- whackiest:section:setup-usage:end -->
 
 <!-- whackiest:section:cli-integrations:start -->
-## CLI Commands & Integrations
+## CLI & Automation Integrations
 
-### CLI Commands
+**CLI Commands:** `whackiest`, `install`, `classify`, `validate`, `readme`, `categories`
 
-- `whackiest`
-- `install`
-- `classify`
-- `validate`
-- `readme`
-- `categories`
-
-### Entry Points
-
-- `whackiest` (`whackiest.cli:main`)
-- `npm run dev`
-- `npm run build`
-- `npm run preview`
-- `npm run test`
-- `npm run test:watch`
-- `npm run tauri`
-
-### Git Hooks
-
-- `commit-msg` (`hooks/commit-msg`)
-- `pre-commit` (`hooks/pre-commit`)
-- `prepare-commit-msg` (`hooks/prepare-commit-msg`)
-
-### GitHub Actions
+**GitHub Actions:**
 
 - `action.yml` — wHACKiest Personalized README Generator (inputs: repo-path, readme-path, problem-statement-file, problem-statement, use-llm, commit-changes)
 - `.github/workflows/ci.yml` — CI
 - `.github/workflows/whackiest-readme.yml` — wHACKiest Personalized README
-
-### Supported Integrations
-
-- Reusable GitHub Action (`action.yml`)
-- pre-commit framework (`.pre-commit-hooks.yaml`)
-- Native Git hooks (`hooks/`)
 <!-- whackiest:section:cli-integrations:end -->
-
-<!-- whackiest:section:architecture:start -->
-## Architecture
-
-| Layer | Technologies |
-| --- | --- |
-| **Languages** | Python (19 files), TypeScript (15 files), Rust (6 files), YAML (4 files), CSS (3 files) |
-| **Frameworks** | React, Vite |
-| **Tooling & CI** | GitHub Actions, pre-commit, Git Hooks |
-
-**Core modules & configuration:** `pyproject.toml`, `package.json`, `action.yml`, `.pre-commit-hooks.yaml`, `.github/workflows/ci.yml`, `.github/workflows/whackiest-readme.yml`, `hooks/commit-msg`, `hooks/pre-commit`, `hooks/prepare-commit-msg`, `src/services/researchClient.test.ts`
-<!-- whackiest:section:architecture:end -->
 
 <!-- whackiest:section:project-structure:start -->
 ## Project Structure
@@ -117,6 +126,14 @@ npm test
 DICE-FINAL/
 ├── .github/
 │   └── workflows/
+├── backend/
+│   ├── app/
+│   ├── pytest.ini
+│   └── requirements.txt
+├── docs/
+│   ├── BACKEND_AUDIT.md
+│   ├── BACKEND_CONTRACT.md
+│   └── FRONTEND_INTEGRATION_BLOCKERS.md
 ├── hooks/
 │   ├── commit-msg
 │   ├── pre-commit
@@ -147,18 +164,10 @@ DICE-FINAL/
 │   ├── __init__.py
 │   ├── __main__.py
 │   ├── cli.py
-│   ├── commit_classifier/
-│   ├── config.py
-│   ├── llm.py
-│   └── readme_generator/
-├── .gitignore
-├── .pre-commit-hooks.yaml
-├── .whackiest.json
-├── PROBLEM_STATEMENT.md
 └── ...
 ```
 
-**Key files:** `pyproject.toml`, `package.json`, `action.yml`, `.pre-commit-hooks.yaml`, `.github/workflows/ci.yml`, `.github/workflows/whackiest-readme.yml`, `hooks/commit-msg`, `hooks/pre-commit`, `hooks/prepare-commit-msg`, `src/services/researchClient.test.ts`
+**Key files:** `pyproject.toml`, `package.json`, `action.yml`, `.pre-commit-hooks.yaml`, `.github/workflows/ci.yml`, `.github/workflows/whackiest-readme.yml`, `hooks/commit-msg`, `hooks/pre-commit`, `hooks/prepare-commit-msg`, `backend/app/tests/test_models_and_events.py`
 <!-- whackiest:section:project-structure:end -->
 
 <!-- whackiest:section:recent-activity:start -->
@@ -166,8 +175,8 @@ DICE-FINAL/
 
 Recent changes classified with wHACKiest commit prefixes:
 
-- **`whack`**: implement compact white sidebar and research UI modules; add wHACKiest commit classifier, personalized README generator, and frontend MVP
-- **`scribble`**: update personalized README [skip ci]
+- **`whack`**: add Phase 0 backend contract docs and Phase 1 FastAPI backend; implement compact white sidebar and research UI modules; add wHACKiest commit classifier, personalized README generator, and frontend MVP
+- **`scribble`**: update personalized README [skip ci]; update personalized README [skip ci]
 <!-- whackiest:section:recent-activity:end -->
 
 ## Development
