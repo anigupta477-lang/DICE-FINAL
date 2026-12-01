@@ -22,7 +22,7 @@ Hackathon teams move fast, which often results in inconsistent Git commit histor
 - Automated Git hooks (`commit-msg` (`hooks/commit-msg`), `pre-commit` (`hooks/pre-commit`), `prepare-commit-msg` (`hooks/prepare-commit-msg`))
 - Automated GitHub Actions workflows for CI and documentation
 - Command-line interface supporting `whackiest`, `install`, `classify`, `validate`, `readme`, `categories`
-- Modular UI components (1 components)
+- Modular UI components (5 components)
 - Inspect staged changes (`git diff --cached`) across file paths, extensions, and code-level signals.
 - Detect ambiguous or multi-category diffs, show alternative categories, and recommend splitting unrelated changes when appropriate.
 - Support optional LLM refinement when an API key is configured, with a fast deterministic fallback that works completely offline.
@@ -103,7 +103,7 @@ npm test
 
 | Layer | Technologies |
 | --- | --- |
-| **Languages** | Python (19 files), TypeScript (11 files), Rust (6 files), YAML (4 files), CSS (2 files) |
+| **Languages** | Python (19 files), TypeScript (15 files), Rust (6 files), YAML (4 files), CSS (3 files) |
 | **Frameworks** | React, Vite |
 | **Tooling & CI** | GitHub Actions, pre-commit, Git Hooks |
 
@@ -166,7 +166,8 @@ DICE-FINAL/
 
 Recent changes classified with wHACKiest commit prefixes:
 
-- **`whack`**: add wHACKiest commit classifier, personalized README generator, and frontend MVP
+- **`whack`**: implement compact white sidebar and research UI modules; add wHACKiest commit classifier, personalized README generator, and frontend MVP
+- **`scribble`**: update personalized README [skip ci]
 <!-- whackiest:section:recent-activity:end -->
 
 ## Development
