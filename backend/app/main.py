@@ -10,6 +10,7 @@ from fastapi.middleware.cors import CORSMiddleware
 from app.adapters.research_engine import ResearchEngineAdapter, build_research_engine_adapter
 from app.agents.gatekeeper.agent import GatekeeperAgent
 from app.api.health import router as health_router
+from app.api.voice import router as voice_router
 from app.api.websocket import router as websocket_router
 from app.config import Settings, get_settings
 from app.logging_config import configure_logging
@@ -17,6 +18,7 @@ from app.orchestration.coordinator import ResearchCoordinator
 from app.orchestration.job_manager import JobManager
 from app.orchestration.logbook import WorkflowLogbook
 from app.providers.bedrock import BedrockClient
+from app.providers.elevenlabs import ElevenLabsClient
 from app.providers.ollama import OllamaClient
 from app.storage.session_store import SessionStore
 
@@ -26,6 +28,7 @@ def create_app(
     settings: Settings | None = None,
     ollama_client: OllamaClient | None = None,
     research_engine: ResearchEngineAdapter | None = None,
+    elevenlabs_client: ElevenLabsClient | None = None,
 ) -> FastAPI:
     """Create and wire the DICE FastAPI application."""
     cfg = settings or get_settings()
@@ -37,6 +40,9 @@ def create_app(
         llm_client = BedrockClient(cfg)
     else:
         llm_client = OllamaClient(cfg)
+
+    voice_ollama_client = llm_client if isinstance(llm_client, OllamaClient) else OllamaClient(cfg)
+    elevenlabs = elevenlabs_client or ElevenLabsClient(cfg)
     engine = research_engine or build_research_engine_adapter(cfg)
     logbook = WorkflowLogbook(cfg.dice_logbook_path)
     session_store = SessionStore(cfg.dice_sessions_dir)
@@ -57,6 +63,9 @@ def create_app(
         yield
         await job_manager.shutdown()
         await llm_client.close()
+        if voice_ollama_client is not llm_client:
+            await voice_ollama_client.close()
+        await elevenlabs.close()
 
     application = FastAPI(
         title="DICE Backend",
@@ -79,11 +88,14 @@ def create_app(
     application.state.settings = cfg
     application.state.llm_client = llm_client
     application.state.ollama_client = llm_client
+    application.state.voice_ollama_client = voice_ollama_client
+    application.state.elevenlabs_client = elevenlabs
     application.state.research_engine = engine
     application.state.logbook = logbook
     application.state.job_manager = job_manager
 
     application.include_router(health_router)
+    application.include_router(voice_router)
     application.include_router(websocket_router)
 
     return application

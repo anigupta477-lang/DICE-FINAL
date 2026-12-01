@@ -51,13 +51,20 @@ class Settings(BaseSettings):
     bedrock_temperature: float = Field(default=0.2, ge=0.0, le=1.0)
     bedrock_timeout_seconds: float = Field(default=60.0, gt=0)
 
+    elevenlabs_api_key: str = ""
+    elevenlabs_voice_id: str = ""
+    elevenlabs_stt_model: str = "scribe_v3"
+    elevenlabs_tts_model: str = "eleven_flash_v2_5"
+    elevenlabs_base_url: str = "https://api.elevenlabs.io"
+    elevenlabs_timeout_seconds: float = Field(default=30.0, gt=0)
+
     @field_validator("dice_max_sources", mode="before")
     @classmethod
     def _clamp_max_sources(cls, value: int | str) -> int:
         parsed = int(value)
         return max(1, min(6, parsed))
 
-    @field_validator("ollama_base_url")
+    @field_validator("ollama_base_url", "elevenlabs_base_url")
     @classmethod
     def _strip_trailing_slash(cls, value: str) -> str:
         return value.rstrip("/")

@@ -7,6 +7,7 @@ import {
   type ConnectionStatus,
   type ResearchState,
   type SourceStatus,
+  type VoiceState,
 } from '../../types/dice';
 import { ResearchInput } from '../ResearchInput/ResearchInput';
 import { ResearchProgress } from '../ResearchProgress/ResearchProgress';
@@ -40,11 +41,23 @@ const SOURCE_STATUS_LABELS: Record<SourceStatus, string> = {
   failed: 'Failed',
 };
 
+const VOICE_STATE_LABELS: Record<VoiceState, string> = {
+  idle: 'Voice Ready',
+  listening: 'Listening',
+  transcribing: 'Transcribing',
+  thinking: 'Thinking',
+  speaking: 'Speaking',
+  error: 'Voice Error',
+};
+
 export function Sidebar() {
   const {
     state,
+    voiceState,
     listening,
     toggleListening,
+    stopSpeaking,
+    clearVoiceError,
     submitResearch,
     saveHighlight,
     addNote,
@@ -58,7 +71,7 @@ export function Sidebar() {
   const [noteText, setNoteText] = useState('');
   const [linkedHighlightId, setLinkedHighlightId] = useState('');
 
-  const { connectionStatus, connectionError, shortcutStatus, research } = state;
+  const { connectionStatus, connectionError, shortcutStatus, research, voice } = state;
   const connectionBadgeLabel =
     connectionStatus === 'error' || (connectionStatus !== 'connected' && Boolean(connectionError))
       ? 'Unavailable'
@@ -189,24 +202,68 @@ export function Sidebar() {
         />
 
         {/* 3. Voice */}
-        <section className="dice-section dice-voice-row" aria-label="Voice activation">
-          <button
-            type="button"
-            className={`dice-voice-btn${listening ? ' dice-voice-btn--active' : ''}`}
-            onClick={toggleListening}
-            aria-pressed={listening}
-          >
-            <span className="dice-voice-dot" aria-hidden="true" />
-            <span>{listening ? 'Listening' : 'Voice Ready'}</span>
-          </button>
-          <span
-            className={`dice-shortcut-pill${
-              shortcutStatus.error ? ' dice-shortcut-pill--warn' : ''
-            }`}
-            title={shortcutStatus.error ?? `Global shortcut: ${shortcutStatus.shortcut}`}
-          >
-            {shortcutStatus.shortcut}
-          </span>
+        <section className="dice-section dice-voice-panel" aria-label="Voice activation">
+          <div className="dice-voice-row">
+            <button
+              type="button"
+              className={`dice-voice-btn dice-voice-btn--${voiceState}${listening ? ' dice-voice-btn--active' : ''}`}
+              onClick={toggleListening}
+              aria-pressed={listening}
+            >
+              <span className="dice-voice-dot" aria-hidden="true" />
+              <span>{VOICE_STATE_LABELS[voiceState]}</span>
+            </button>
+            <div className="dice-voice-controls">
+              {voiceState === 'speaking' && (
+                <button
+                  type="button"
+                  className="dice-voice-stop-btn"
+                  onClick={stopSpeaking}
+                  aria-label="Stop speaking"
+                >
+                  Stop
+                </button>
+              )}
+              <span
+                className={`dice-shortcut-pill${
+                  shortcutStatus.error ? ' dice-shortcut-pill--warn' : ''
+                }`}
+                title={shortcutStatus.error ?? `Push-to-talk: ${shortcutStatus.shortcut}`}
+              >
+                {shortcutStatus.shortcut}
+              </span>
+            </div>
+          </div>
+
+          {voice.transcript && (
+            <p className="dice-voice-transcript" title={voice.transcript}>
+              “{voice.transcript}”
+            </p>
+          )}
+
+          {voice.lastResponse && voiceState === 'speaking' && (
+            <p className="dice-voice-response" title={voice.lastResponse}>
+              {voice.lastResponse}
+            </p>
+          )}
+
+          {voice.errorMessage && (
+            <div className="dice-inline-feedback" role="alert">
+              <span>
+                {voice.errorCode === 'VOICE_NOT_CONFIGURED'
+                  ? 'Voice not configured: add ELEVENLABS_API_KEY and ELEVENLABS_VOICE_ID in backend/.env.'
+                  : voice.errorMessage}
+              </span>
+              <button
+                type="button"
+                className="dice-inline-dismiss"
+                onClick={clearVoiceError}
+                aria-label="Dismiss voice error"
+              >
+                ×
+              </button>
+            </div>
+          )}
         </section>
 
         {/* 4. Active query & V1 status badges */}

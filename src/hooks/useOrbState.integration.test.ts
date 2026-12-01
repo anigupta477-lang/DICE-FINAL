@@ -220,6 +220,7 @@ vi.mock('../services/desktop', () => {
   const DICE_EVENTS = {
     SIDEBAR_VISIBILITY: 'dice://sidebar-visibility',
     VOICE_TOGGLE: 'dice://voice-toggle',
+    VOICE_HOTKEY: 'dice://voice-hotkey',
     STATE_SYNC: 'dice://state-sync',
     RESEARCH_COMMAND: 'dice://research-command',
     STATE_SYNC_REQUEST: 'dice://state-sync-request',
@@ -254,6 +255,8 @@ vi.mock('../services/desktop', () => {
       ipcState.listen(DICE_EVENTS.SIDEBAR_VISIBILITY, handler as (p: unknown) => void),
     onVoiceToggle: (handler: () => void) =>
       ipcState.listen(DICE_EVENTS.VOICE_TOGGLE, () => handler()),
+    onVoiceHotkey: (handler: (payload: { state: 'pressed' | 'released' }) => void) =>
+      ipcState.listen(DICE_EVENTS.VOICE_HOTKEY, handler as (p: unknown) => void),
     onStateSync: (handler: (payload: DiceAppState) => void) =>
       ipcState.listen(DICE_EVENTS.STATE_SYNC, handler as (p: unknown) => void),
     onResearchCommand: (handler: (payload: ResearchCommandMessage) => void) =>

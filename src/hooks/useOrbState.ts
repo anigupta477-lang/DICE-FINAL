@@ -1,4 +1,6 @@
 import { useCallback, useEffect, useReducer, useRef } from 'react';
+import { VoiceAudioPlayer } from '../services/audioPlayer';
+import { AudioRecorder, AudioRecorderError } from '../services/audioRecorder';
 import {
   broadcastState,
   dispatchResearchCommand,
@@ -10,20 +12,29 @@ import {
   onSidebarVisibility,
   onStateSync,
   onStateSyncRequest,
+  onVoiceHotkey,
   onVoiceToggle,
   requestStateSync,
   updateVoiceShortcut,
   type ResearchCommandMessage,
 } from '../services/desktop';
 import { ResearchClient } from '../services/researchClient';
+import { parseVoiceCommand } from '../services/voiceCommands';
+import {
+  deriveHttpUrlFromWs,
+  VoiceClient,
+  VoiceClientError,
+} from '../services/voiceClient';
 import {
   ACTIVE_RESEARCH_STATES,
   createInitialDiceState,
   reduceDiceState,
+  type BackendEvent,
   type DiceAction,
   type DiceAppState,
   type OrbVisualState,
   type ShortcutStatus,
+  type VoiceState,
 } from '../types/dice';
 
 export interface UseOrbStateOptions {
@@ -31,15 +42,21 @@ export interface UseOrbStateOptions {
   wsUrl?: string;
   autoConnect?: boolean;
   clientFactory?: () => ResearchClient;
+  voiceClientFactory?: () => VoiceClient;
+  audioRecorderFactory?: () => AudioRecorder;
+  audioPlayerFactory?: () => VoiceAudioPlayer;
 }
 
 export interface UseOrbStateResult {
   state: DiceAppState;
   orbVisualState: OrbVisualState;
+  voiceState: VoiceState;
   listening: boolean;
   sidebarVisible: boolean;
   toggleListening: () => void;
   setListening: (listening: boolean) => void;
+  stopSpeaking: () => void;
+  clearVoiceError: () => void;
   submitResearch: (query: string, mode?: 'voice' | 'text') => boolean;
   saveHighlight: (sourceId?: string) => boolean;
   addNote: (sourceId: string, text: string, highlightId?: string) => boolean;
@@ -55,14 +72,42 @@ export interface UseOrbStateResult {
 }
 
 export function useOrbState(options: UseOrbStateOptions = {}): UseOrbStateResult {
-  const { role = 'orb', wsUrl, autoConnect = true, clientFactory } = options;
+  const {
+    role = 'orb',
+    wsUrl,
+    autoConnect = true,
+    clientFactory,
+    voiceClientFactory,
+    audioRecorderFactory,
+    audioPlayerFactory,
+  } = options;
   const [state, rawDispatch] = useReducer(reduceDiceState, undefined, createInitialDiceState);
   const stateRef = useRef<DiceAppState>(state);
   stateRef.current = state;
 
   const clientRef = useRef<ResearchClient | null>(null);
-  if (role === 'orb' && !clientRef.current) {
-    clientRef.current = clientFactory ? clientFactory() : new ResearchClient({ url: wsUrl });
+  const voiceClientRef = useRef<VoiceClient | null>(null);
+  const audioRecorderRef = useRef<AudioRecorder | null>(null);
+  const audioPlayerRef = useRef<VoiceAudioPlayer | null>(null);
+  const ttsAbortRef = useRef<AbortController | null>(null);
+  const speechGenRef = useRef(0);
+  const voiceRequestIdsRef = useRef<Set<string>>(new Set());
+
+  if (role === 'orb') {
+    if (!clientRef.current) {
+      clientRef.current = clientFactory ? clientFactory() : new ResearchClient({ url: wsUrl });
+    }
+    if (!voiceClientRef.current) {
+      voiceClientRef.current = voiceClientFactory
+        ? voiceClientFactory()
+        : new VoiceClient({ baseUrl: deriveHttpUrlFromWs(wsUrl) });
+    }
+    if (!audioRecorderRef.current) {
+      audioRecorderRef.current = audioRecorderFactory ? audioRecorderFactory() : new AudioRecorder();
+    }
+    if (!audioPlayerRef.current) {
+      audioPlayerRef.current = audioPlayerFactory ? audioPlayerFactory() : new VoiceAudioPlayer();
+    }
   }
 
   const dispatchAndSync = useCallback(
@@ -111,10 +156,157 @@ export function useOrbState(options: UseOrbStateOptions = {}): UseOrbStateResult
           return client.stopResearch(command.payload.requestId);
         case 'request_state':
           return client.requestState(command.payload.requestId);
+        case 'voice_toggle':
+        case 'voice_stop_speaking':
+          return true;
       }
     },
     [role],
   );
+
+  const stopSpeakingInternal = useCallback(() => {
+    speechGenRef.current += 1;
+    if (ttsAbortRef.current) {
+      ttsAbortRef.current.abort();
+      ttsAbortRef.current = null;
+    }
+    audioPlayerRef.current?.stop();
+    if (stateRef.current.voice.state === 'speaking') {
+      dispatchAndSync({
+        type: 'SET_VOICE_STATE',
+        voiceState: 'idle',
+        timestamp: new Date().toISOString(),
+      });
+    }
+  }, [dispatchAndSync]);
+
+  const speakText = useCallback(
+    async (text: string) => {
+      const cleaned = text.trim();
+      if (!cleaned || role !== 'orb' || !voiceClientRef.current || !audioPlayerRef.current) {
+        return;
+      }
+
+      stopSpeakingInternal();
+      const gen = speechGenRef.current;
+      const controller = new AbortController();
+      ttsAbortRef.current = controller;
+
+      const now = new Date().toISOString();
+      dispatchAndSync({ type: 'SET_VOICE_RESPONSE', response: cleaned, timestamp: now });
+      dispatchAndSync({ type: 'SET_VOICE_STATE', voiceState: 'speaking', timestamp: now });
+
+      try {
+        const audioBlob = await voiceClientRef.current.synthesizeSpeech(cleaned, controller.signal);
+        if (speechGenRef.current !== gen) {
+          return;
+        }
+        const playback = await audioPlayerRef.current.playBlob(audioBlob);
+        if (speechGenRef.current !== gen || playback.stopped) {
+          return;
+        }
+        if (playback.error) {
+          dispatchAndSync({
+            type: 'SET_VOICE_ERROR',
+            code: 'PLAYBACK_ERROR',
+            message: playback.error,
+            timestamp: new Date().toISOString(),
+          });
+          return;
+        }
+        if (stateRef.current.voice.state === 'speaking') {
+          dispatchAndSync({
+            type: 'SET_VOICE_STATE',
+            voiceState: 'idle',
+            timestamp: new Date().toISOString(),
+          });
+        }
+      } catch (err) {
+        if (speechGenRef.current !== gen) {
+          return;
+        }
+        if (err instanceof VoiceClientError) {
+          if (err.code === 'TTS_ABORTED') {
+            return;
+          }
+          dispatchAndSync({
+            type: 'SET_VOICE_ERROR',
+            code: err.code,
+            message: err.message,
+            timestamp: new Date().toISOString(),
+          });
+          return;
+        }
+        dispatchAndSync({
+          type: 'SET_VOICE_ERROR',
+          code: 'TTS_FAILED',
+          message: err instanceof Error ? err.message : 'Failed to speak response.',
+          timestamp: new Date().toISOString(),
+        });
+      } finally {
+        if (ttsAbortRef.current === controller) {
+          ttsAbortRef.current = null;
+        }
+      }
+    },
+    [dispatchAndSync, role, stopSpeakingInternal],
+  );
+
+  const handleVoiceBackendEvent = useCallback(
+    (event: BackendEvent) => {
+      if (role !== 'orb') return;
+      if (event.type === 'source.active_changed') {
+        if (!voiceRequestIdsRef.current.has(event.payload.requestId)) return;
+        if (event.payload.status === 'reviewing') {
+          const title = event.payload.title || event.payload.domain || 'Untitled source';
+          void speakText(`Source ${event.payload.index} of ${event.payload.total}: ${title}.`);
+        }
+      } else if (event.type === 'highlight.saved') {
+        if (!voiceRequestIdsRef.current.has(event.payload.requestId)) return;
+        void speakText('Highlight saved.');
+      } else if (event.type === 'research.completed') {
+        if (!voiceRequestIdsRef.current.has(event.payload.requestId)) return;
+        voiceRequestIdsRef.current.delete(event.payload.requestId);
+        void speakText('Research complete. All sources reviewed.');
+      } else if (event.type === 'research.failed') {
+        if (!voiceRequestIdsRef.current.has(event.payload.requestId)) return;
+        voiceRequestIdsRef.current.delete(event.payload.requestId);
+        void speakText(`Research failed. ${event.payload.error}`);
+      } else if (event.type === 'research.cancelled') {
+        voiceRequestIdsRef.current.delete(event.payload.requestId);
+      }
+    },
+    [role, speakText],
+  );
+
+  const startVoiceCapture = useCallback(async () => {
+    if (role !== 'orb' || !audioRecorderRef.current) return;
+    if (audioRecorderRef.current.isRecording()) return;
+
+    stopSpeakingInternal();
+    try {
+      await audioRecorderRef.current.start();
+      dispatchAndSync({
+        type: 'SET_VOICE_STATE',
+        voiceState: 'listening',
+        timestamp: new Date().toISOString(),
+      });
+    } catch (err) {
+      const code = err instanceof AudioRecorderError ? err.code : 'MIC_ACCESS_FAILED';
+      const message = err instanceof Error ? err.message : 'Failed to start microphone.';
+      dispatchAndSync({
+        type: 'SET_VOICE_ERROR',
+        code,
+        message,
+        timestamp: new Date().toISOString(),
+      });
+    }
+  }, [dispatchAndSync, role, stopSpeakingInternal]);
+
+  const startVoiceCaptureRef = useRef(startVoiceCapture);
+  startVoiceCaptureRef.current = startVoiceCapture;
+
+  const finishVoiceCaptureRef = useRef<() => Promise<void>>(async () => {});
 
   useEffect(() => {
     let active = true;
@@ -154,7 +346,23 @@ export function useOrbState(options: UseOrbStateOptions = {}): UseOrbStateResult
     if (role === 'orb') {
       void onVoiceToggle(() => {
         if (active) {
-          dispatchAndSync({ type: 'VOICE_TOGGLED' });
+          if (audioRecorderRef.current?.isRecording() || stateRef.current.voice.state === 'listening') {
+            void finishVoiceCaptureRef.current();
+          } else {
+            void startVoiceCaptureRef.current();
+          }
+        }
+      }).then((unlisten) => {
+        if (active) unlisteners.push(unlisten);
+        else unlisten();
+      });
+
+      void onVoiceHotkey(({ state: keyState }) => {
+        if (!active) return;
+        if (keyState === 'pressed') {
+          void startVoiceCaptureRef.current();
+        } else if (keyState === 'released') {
+          void finishVoiceCaptureRef.current();
         }
       }).then((unlisten) => {
         if (active) unlisteners.push(unlisten);
@@ -169,6 +377,9 @@ export function useOrbState(options: UseOrbStateOptions = {}): UseOrbStateResult
               return;
             }
             const { requestId, query, mode } = command.payload;
+            if (mode === 'voice') {
+              voiceRequestIdsRef.current.add(requestId);
+            }
             dispatchAndSync({
               type: 'LOCAL_SUBMIT_RESEARCH',
               requestId,
@@ -200,6 +411,16 @@ export function useOrbState(options: UseOrbStateOptions = {}): UseOrbStateResult
           case 'request_state':
             clientRef.current?.requestState(command.payload.requestId);
             void broadcastState(stateRef.current);
+            break;
+          case 'voice_toggle':
+            if (audioRecorderRef.current?.isRecording() || stateRef.current.voice.state === 'listening') {
+              void finishVoiceCaptureRef.current();
+            } else {
+              void startVoiceCaptureRef.current();
+            }
+            break;
+          case 'voice_stop_speaking':
+            stopSpeakingInternal();
             break;
         }
       }).then((unlisten) => {
@@ -237,6 +458,7 @@ export function useOrbState(options: UseOrbStateOptions = {}): UseOrbStateResult
       unsubEvent = client.onEvent((event) => {
         if (active) {
           dispatchAndSync({ type: 'BACKEND_EVENT', event });
+          handleVoiceBackendEvent(event);
         }
       });
 
@@ -286,12 +508,14 @@ export function useOrbState(options: UseOrbStateOptions = {}): UseOrbStateResult
       unsubStatus?.();
       unsubEvent?.();
       client?.disconnect();
+      audioRecorderRef.current?.cancel();
+      if (ttsAbortRef.current) {
+        ttsAbortRef.current.abort();
+        ttsAbortRef.current = null;
+      }
+      audioPlayerRef.current?.stop();
     };
-  }, [autoConnect, dispatchAndSync, role]);
-
-  const toggleListening = useCallback(() => {
-    dispatchAndSync({ type: 'VOICE_TOGGLED' });
-  }, [dispatchAndSync]);
+  }, [autoConnect, dispatchAndSync, handleVoiceBackendEvent, role, stopSpeakingInternal]);
 
   const setListening = useCallback(
     (listening: boolean) => {
@@ -299,6 +523,18 @@ export function useOrbState(options: UseOrbStateOptions = {}): UseOrbStateResult
     },
     [dispatchAndSync],
   );
+
+  const stopSpeaking = useCallback(() => {
+    if (role === 'sidebar') {
+      void forwardCommand({ type: 'voice_stop_speaking' });
+      return;
+    }
+    stopSpeakingInternal();
+  }, [forwardCommand, role, stopSpeakingInternal]);
+
+  const clearVoiceError = useCallback(() => {
+    dispatchAndSync({ type: 'CLEAR_VOICE_ERROR' });
+  }, [dispatchAndSync]);
 
   const submitResearch = useCallback(
     (query: string, mode: 'voice' | 'text' = 'text'): boolean => {
@@ -315,6 +551,10 @@ export function useOrbState(options: UseOrbStateOptions = {}): UseOrbStateResult
         typeof crypto !== 'undefined' && typeof crypto.randomUUID === 'function'
           ? crypto.randomUUID()
           : `req-${Date.now()}`;
+
+      if (role === 'orb' && mode === 'voice') {
+        voiceRequestIdsRef.current.add(requestId);
+      }
 
       dispatchAndSync({
         type: 'LOCAL_SUBMIT_RESEARCH',
@@ -385,6 +625,147 @@ export function useOrbState(options: UseOrbStateOptions = {}): UseOrbStateResult
     });
   }, [forwardCommand]);
 
+  const finishVoiceCapture = useCallback(async () => {
+    if (role !== 'orb' || !audioRecorderRef.current || !voiceClientRef.current) return;
+    if (!audioRecorderRef.current.isRecording() && stateRef.current.voice.state !== 'listening') {
+      return;
+    }
+
+    dispatchAndSync({
+      type: 'SET_VOICE_STATE',
+      voiceState: 'transcribing',
+      timestamp: new Date().toISOString(),
+    });
+
+    try {
+      const recorded = await audioRecorderRef.current.stop();
+      const { text } = await voiceClientRef.current.transcribeAudio(recorded.blob, recorded.mimeType);
+      const parsed = parseVoiceCommand(text);
+
+      if (parsed.type === 'empty') {
+        dispatchAndSync({
+          type: 'SET_VOICE_TRANSCRIPT',
+          transcript: '',
+          lastCommand: null,
+          timestamp: new Date().toISOString(),
+        });
+        dispatchAndSync({
+          type: 'SET_VOICE_STATE',
+          voiceState: 'idle',
+          timestamp: new Date().toISOString(),
+        });
+        return;
+      }
+
+      dispatchAndSync({
+        type: 'SET_VOICE_TRANSCRIPT',
+        transcript: text.trim(),
+        lastCommand: parsed.type,
+        timestamp: new Date().toISOString(),
+      });
+
+      switch (parsed.type) {
+        case 'research':
+        case 'query': {
+          if (ACTIVE_RESEARCH_STATES.has(stateRef.current.research.state)) {
+            await speakText('A research session is already running.');
+            return;
+          }
+          const ok = submitResearch(parsed.query, 'voice');
+          if (ok) {
+            await speakText(`Researching ${parsed.query}.`);
+          } else {
+            dispatchAndSync({
+              type: 'SET_VOICE_STATE',
+              voiceState: 'idle',
+              timestamp: new Date().toISOString(),
+            });
+          }
+          return;
+        }
+        case 'save_highlight': {
+          const ok = saveHighlight();
+          await speakText(ok ? 'Saving highlight.' : 'No active source to highlight.');
+          return;
+        }
+        case 'next_source': {
+          const ok = nextSource();
+          await speakText(ok ? 'Opening next source.' : 'No active research session.');
+          return;
+        }
+        case 'skip_source': {
+          const ok = skipSource();
+          await speakText(ok ? 'Skipping this source.' : 'No active research session.');
+          return;
+        }
+        case 'stop_research': {
+          const ok = stopResearch();
+          await speakText(ok ? 'Stopping research.' : 'No active research session to stop.');
+          return;
+        }
+        case 'explain': {
+          dispatchAndSync({
+            type: 'SET_VOICE_STATE',
+            voiceState: 'thinking',
+            timestamp: new Date().toISOString(),
+          });
+          const activeResearch = stateRef.current.research;
+          const activeSource = activeResearch.sources.find(
+            (s) => s.id === activeResearch.activeSourceId,
+          );
+          const latestHighlight =
+            activeResearch.highlights.length > 0
+              ? activeResearch.highlights[activeResearch.highlights.length - 1]?.passage
+              : undefined;
+          const result = await voiceClientRef.current.explain({
+            prompt: parsed.prompt,
+            requestId: activeResearch.requestId,
+            activeSourceTitle: activeSource?.title,
+            activeSourceUrl: activeSource?.url,
+            latestHighlight,
+          });
+          await speakText(result.text);
+          return;
+        }
+      }
+    } catch (err) {
+      const code =
+        err instanceof VoiceClientError || err instanceof AudioRecorderError
+          ? err.code
+          : 'VOICE_ERROR';
+      const message = err instanceof Error ? err.message : 'Voice processing failed.';
+      dispatchAndSync({
+        type: 'SET_VOICE_ERROR',
+        code,
+        message,
+        timestamp: new Date().toISOString(),
+      });
+    }
+  }, [
+    dispatchAndSync,
+    nextSource,
+    role,
+    saveHighlight,
+    skipSource,
+    speakText,
+    stopResearch,
+    submitResearch,
+  ]);
+
+  finishVoiceCaptureRef.current = finishVoiceCapture;
+
+  const toggleListening = useCallback(() => {
+    if (role === 'sidebar') {
+      void forwardCommand({ type: 'voice_toggle' });
+      return;
+    }
+    if (audioRecorderRef.current?.isRecording() || stateRef.current.voice.state === 'listening') {
+      void finishVoiceCapture();
+    } else {
+      void startVoiceCapture();
+    }
+  }, [finishVoiceCapture, forwardCommand, role, startVoiceCapture]);
+
   const requestState = useCallback(
     (requestId?: string): boolean => {
       const targetId = requestId ?? stateRef.current.research.requestId ?? undefined;
@@ -424,10 +805,13 @@ export function useOrbState(options: UseOrbStateOptions = {}): UseOrbStateResult
   return {
     state,
     orbVisualState: state.orbVisualState,
+    voiceState: state.voice.state,
     listening: state.listening,
     sidebarVisible: state.sidebarVisible,
     toggleListening,
     setListening,
+    stopSpeaking,
+    clearVoiceError,
     submitResearch,
     saveHighlight,
     addNote,

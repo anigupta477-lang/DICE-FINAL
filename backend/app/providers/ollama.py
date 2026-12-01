@@ -216,6 +216,80 @@ class OllamaClient:
         assert last_error is not None
         raise last_error
 
+    async def chat_text(
+        self,
+        *,
+        system_prompt: str,
+        user_prompt: str,
+        model: str | None = None,
+        cancel_event: asyncio.Event | None = None,
+    ) -> str:
+        """Execute a plain-text chat completion against local Ollama."""
+        target_model = (model or self.settings.ollama_model).strip()
+        if not target_model:
+            raise OllamaConfigError("OLLAMA_MODEL is not configured")
+
+        payload = {
+            "model": target_model,
+            "messages": [
+                {"role": "system", "content": system_prompt},
+                {"role": "user", "content": user_prompt},
+            ],
+            "stream": False,
+            "think": self.settings.ollama_think,
+            "options": {"temperature": self.settings.ollama_temperature},
+        }
+
+        attempts = self.settings.ollama_max_retries + 1
+        last_error: OllamaError | None = None
+
+        for attempt in range(attempts):
+            if cancel_event is not None and cancel_event.is_set():
+                raise asyncio.CancelledError("Job cancelled before Ollama request")
+
+            try:
+                response = await self._post_with_cancel(payload, cancel_event)
+                if response.status_code == 404:
+                    raise OllamaModelNotFoundError(
+                        f"Configured Ollama model '{target_model}' was not found"
+                    )
+                response.raise_for_status()
+
+                body = response.json()
+                content = body.get("message", {}).get("content")
+                if not isinstance(content, str) or not content.strip():
+                    raise OllamaResponseError("Ollama returned empty message content")
+                return content.strip()
+            except OllamaModelNotFoundError:
+                raise
+            except asyncio.CancelledError:
+                raise
+            except httpx.TimeoutException as exc:
+                last_error = OllamaTimeoutError(
+                    f"Ollama request timed out after {self.settings.ollama_timeout_seconds}s"
+                )
+                logger.warning(
+                    "Ollama text request timeout",
+                    extra={"attempt": attempt + 1, "model": target_model, "error": str(exc)},
+                )
+            except httpx.HTTPError as exc:
+                last_error = OllamaUnavailableError(
+                    f"Local Ollama service unavailable at {self.settings.ollama_base_url}: {exc}"
+                )
+                logger.warning(
+                    "Ollama text HTTP error",
+                    extra={"attempt": attempt + 1, "model": target_model, "error": str(exc)},
+                )
+            except (json.JSONDecodeError, ValueError, OllamaResponseError) as exc:
+                last_error = OllamaResponseError(f"Invalid response from Ollama: {exc}")
+                logger.warning(
+                    "Ollama invalid text response",
+                    extra={"attempt": attempt + 1, "model": target_model, "error": str(exc)},
+                )
+
+        assert last_error is not None
+        raise last_error
+
     async def _post_with_cancel(
         self,
         payload: dict[str, Any],
