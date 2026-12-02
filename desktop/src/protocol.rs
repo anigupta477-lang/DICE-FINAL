@@ -21,6 +21,9 @@ impl ResearchState {
     pub fn is_active(self) -> bool {
         matches!(self, Self::Discovering | Self::AwaitingReview | Self::Reviewing)
     }
+    pub fn is_terminal(self) -> bool {
+        matches!(self, Self::Completed | Self::Failed | Self::Cancelled)
+    }
     pub fn label(self) -> &'static str {
         match self {
             Self::Idle => "Idle",
@@ -113,6 +116,8 @@ pub struct Snapshot {
     #[serde(alias = "researchStatus")]
     pub state: Option<ResearchState>,
     #[serde(default)]
+    pub step: Option<String>,
+    #[serde(default)]
     pub query: String,
     #[serde(default)]
     pub sources: Vec<SourceItem>,
@@ -173,7 +178,7 @@ pub enum BackendEvent {
     State(Snapshot),
     AgentStatus { request_id: String, label: String, status: String, detail: Option<String> },
     Browser(BrowserRequest),
-    Error { request_id: Option<String>, message: String },
+    Error { request_id: Option<String>, code: Option<String>, message: String },
 }
 
 fn s(v: &Value, key: &str) -> Option<String> {
@@ -243,7 +248,11 @@ pub fn parse_event(raw: &str) -> Option<BackendEvent> {
             command_id: s(p, "commandId"),
             action: BrowserAction::Close,
         }),
-        "error" => BackendEvent::Error { request_id: rid(), message: s(p, "message").unwrap_or_default() },
+        "error" => BackendEvent::Error {
+            request_id: rid(),
+            code: s(p, "code"),
+            message: s(p, "message").unwrap_or_default(),
+        },
         _ => return None,
     })
 }
@@ -256,6 +265,7 @@ pub enum Command {
     NextSource,
     SkipSource,
     Stop,
+    RequestState,
 }
 
 pub fn new_id() -> String {
@@ -271,9 +281,15 @@ pub fn encode_command(cmd: &Command, request_id: &str, active_source: Option<&st
         Command::NextSource => ("next_source", serde_json::json!({})),
         Command::SkipSource => ("skip_source", serde_json::json!({})),
         Command::Stop => ("stop_research", serde_json::json!({})),
+        Command::RequestState => ("request_state", serde_json::json!({})),
     };
-    payload["requestId"] = request_id.into();
-    if let (Some(src), false) = (active_source, matches!(cmd, Command::Submit { .. } | Command::Stop)) {
+    if !request_id.is_empty() {
+        payload["requestId"] = request_id.into();
+    }
+    if let (Some(src), false) = (
+        active_source,
+        matches!(cmd, Command::Submit { .. } | Command::Stop | Command::RequestState),
+    ) {
         payload["sourceId"] = src.into();
     }
     serde_json::json!({ "type": kind, "commandId": new_id(), "payload": payload }).to_string()
@@ -328,6 +344,31 @@ impl Research {
         };
     }
 
+    /// True when `event` is a non-terminal `research.state` snapshot for an unknown job
+    /// and this client has no live job of its own (no request id, or idle/terminal state).
+    pub fn would_adopt(&self, event: &BackendEvent) -> bool {
+        let BackendEvent::State(snap) = event else { return false };
+        let free = self.request_id.is_none() || !self.state.is_active();
+        free && snap.state.is_some_and(ResearchState::is_active)
+            && !snap.request_id.is_empty()
+            && !self.owns(&snap.request_id)
+    }
+
+    /// Like [`apply`](Self::apply), but adopts a job per [`would_adopt`](Self::would_adopt).
+    /// Everything else keeps the request-id guard.
+    pub fn apply_or_adopt(&mut self, event: BackendEvent) -> bool {
+        if self.would_adopt(&event) {
+            if let BackendEvent::State(snap) = &event {
+                *self = Research {
+                    request_id: Some(snap.request_id.clone()),
+                    state: ResearchState::Discovering,
+                    ..Default::default()
+                };
+            }
+        }
+        self.apply(event)
+    }
+
     pub fn processed(&self) -> usize {
         self.sources
             .iter()
@@ -354,7 +395,11 @@ impl Research {
     }
 
     fn apply_snapshot(&mut self, snap: Snapshot, fallback: ResearchState) {
-        self.state = snap.state.unwrap_or(fallback);
+        self.state = match snap.state {
+            Some(s) if fallback.is_terminal() && !s.is_terminal() => fallback,
+            Some(s) => s,
+            None => fallback,
+        };
         if !snap.query.is_empty() {
             self.query = snap.query;
         }
@@ -411,13 +456,30 @@ impl Research {
                 self.step = "Ready to review".into();
             }
             E::ActiveChanged { source_id, status, .. } => {
+                for src in &mut self.sources {
+                    if src.id != source_id && src.status == SourceStatus::Reviewing {
+                        src.status = SourceStatus::Reviewed;
+                    }
+                }
                 self.set_source_status(&source_id, status, None);
                 self.active_source_id = Some(source_id);
                 self.state = ResearchState::Reviewing;
+                self.error = None;
             }
-            E::HighlightSaved { highlight, .. } => self.highlights.push(highlight),
-            E::NoteSaved { note, .. } => self.notes.push(note),
-            E::SourceStatus { source_id, status, error, .. } => self.set_source_status(&source_id, status, error),
+            E::HighlightSaved { highlight, .. } => {
+                self.highlights.push(highlight);
+                self.error = None;
+            }
+            E::NoteSaved { note, .. } => {
+                self.notes.push(note);
+                self.error = None;
+            }
+            E::SourceStatus { source_id, status, error, .. } => {
+                self.set_source_status(&source_id, status, error);
+                if status != SourceStatus::Failed {
+                    self.error = None;
+                }
+            }
             E::Validation { status, notes, .. } => {
                 self.validation = status;
                 self.validation_notes = notes;
@@ -428,7 +490,17 @@ impl Research {
             }
             E::State(snap) => {
                 let current = self.state;
+                // A held terminal state wins over a stale non-terminal snapshot: ignore it whole.
+                if current.is_terminal() && snap.state.is_some_and(|s| !s.is_terminal()) {
+                    return false;
+                }
+                let step = snap.step.clone();
                 self.apply_snapshot(snap, current);
+                if let Some(s) = step {
+                    if !s.is_empty() {
+                        self.step = s;
+                    }
+                }
             }
             E::Failed { error, .. } => {
                 self.state = ResearchState::Failed;
@@ -454,6 +526,53 @@ mod tests {
 
     fn ev(raw: &str) -> BackendEvent {
         parse_event(raw).expect("parses")
+    }
+
+    fn state_ev(id: &str, state: &str) -> BackendEvent {
+        ev(&format!(
+            r#"{{"type":"research.state","payload":{{"requestId":"{id}","state":"{state}","query":"old q"}}}}"#
+        ))
+    }
+
+    #[test]
+    fn adopts_active_snapshot_when_free() {
+        let mut r = Research::default();
+        assert!(r.apply_or_adopt(state_ev("old", "reviewing")));
+        assert_eq!(r.request_id.as_deref(), Some("old"));
+        assert_eq!(r.state, ResearchState::Reviewing);
+        assert_eq!(r.query, "old q");
+
+        let mut done = Research::default();
+        done.begin("a".into(), "q".into());
+        done.state = ResearchState::Completed;
+        assert!(done.apply_or_adopt(state_ev("old", "awaiting_review")));
+        assert_eq!(done.request_id.as_deref(), Some("old"));
+    }
+
+    #[test]
+    fn does_not_adopt_when_busy_or_terminal_snapshot() {
+        let mut r = Research::default();
+        r.begin("mine".into(), "q".into());
+        assert!(!r.apply_or_adopt(state_ev("old", "reviewing")));
+        assert_eq!(r.request_id.as_deref(), Some("mine"));
+
+        let mut free = Research::default();
+        assert!(!free.apply_or_adopt(state_ev("old", "completed")));
+        assert!(free.request_id.is_none());
+        assert!(!free.apply_or_adopt(state_ev("", "idle")));
+        assert!(free.request_id.is_none());
+        // Non-state events for foreign ids still ignored.
+        assert!(!free.apply_or_adopt(ev(r#"{"type":"research.failed","payload":{"requestId":"x","error":"e"}}"#)));
+    }
+
+    #[test]
+    fn parses_error_code_and_empty_request_id_omitted() {
+        match ev(r#"{"type":"error","payload":{"requestId":"r","code":"JOB_ALREADY_ACTIVE","message":"m"}}"#) {
+            BackendEvent::Error { code, .. } => assert_eq!(code.as_deref(), Some("JOB_ALREADY_ACTIVE")),
+            e => panic!("{e:?}"),
+        }
+        let raw = encode_command(&Command::RequestState, "", None);
+        assert!(!raw.contains("requestId"));
     }
 
     #[test]
@@ -516,5 +635,50 @@ mod tests {
         assert_eq!(out["payload"]["action"], "open_source");
         assert_eq!(out["payload"]["ok"], false);
         assert_eq!(out["payload"]["commandId"], "c1");
+    }
+
+    #[test]
+    fn stale_snapshot_ignored_whole_when_terminal() {
+        let mut r = Research::default();
+        r.begin("r1".into(), "q".into());
+        r.apply(ev(r#"{"type":"research.completed","payload":{"requestId":"r1","query":"q",
+            "sources":[],"highlights":[],"notes":[],"citations":[]}}"#));
+        assert_eq!(r.state, ResearchState::Completed);
+
+        r.apply(ev(r#"{"type":"research.state","payload":{"requestId":"r1","state":"reviewing","step":"Stale step"}}"#));
+        assert_eq!(r.state, ResearchState::Completed);
+        assert_eq!(r.step, "Completed");
+    }
+
+    #[test]
+    fn active_changed_transitions_previous_reviewing_and_clears_error() {
+        let mut r = Research::default();
+        r.begin("r1".into(), "q".into());
+        r.apply(ev(r#"{"type":"source.queue_ready","payload":{"requestId":"r1","sources":[
+            {"id":"a","url":"u1","title":"A","order":0,"status":"queued"},
+            {"id":"b","url":"u2","title":"B","order":1,"status":"queued"}]}}"#));
+
+        r.apply(ev(r#"{"type":"error","payload":{"requestId":"r1","message":"oops"}}"#));
+        assert_eq!(r.error.as_deref(), Some("oops"));
+
+        r.apply(ev(r#"{"type":"source.active_changed","payload":{"requestId":"r1","sourceId":"a","status":"reviewing"}}"#));
+        assert_eq!(r.error, None);
+        assert_eq!(r.sources[0].status, SourceStatus::Reviewing);
+
+        r.apply(ev(r#"{"type":"source.active_changed","payload":{"requestId":"r1","sourceId":"b","status":"reviewing"}}"#));
+        assert_eq!(r.sources[0].status, SourceStatus::Reviewed);
+        assert_eq!(r.sources[1].status, SourceStatus::Reviewing);
+
+        r.apply(ev(r#"{"type":"error","payload":{"requestId":"r1","message":"err1"}}"#));
+        r.apply(ev(r#"{"type":"highlight.saved","payload":{"requestId":"r1","highlight":{"id":"h1","passage":"p"}}}"#));
+        assert_eq!(r.error, None);
+
+        r.apply(ev(r#"{"type":"error","payload":{"requestId":"r1","message":"err2"}}"#));
+        r.apply(ev(r#"{"type":"note.saved","payload":{"requestId":"r1","note":{"id":"n1","text":"t"}}}"#));
+        assert_eq!(r.error, None);
+
+        r.apply(ev(r#"{"type":"error","payload":{"requestId":"r1","message":"err3"}}"#));
+        r.apply(ev(r#"{"type":"source.reviewed","payload":{"requestId":"r1","sourceId":"b"}}"#));
+        assert_eq!(r.error, None);
     }
 }

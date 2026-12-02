@@ -27,6 +27,8 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, LazyLock, Mutex};
 use std::time::Duration;
 
+use crate::protocol::ResearchState;
+
 // ---------------------------------------------------------------------------
 // Constants (ported from the TS services)
 // ---------------------------------------------------------------------------
@@ -124,7 +126,7 @@ pub enum VoiceCommand {
     StopResearch,
     /// Bare "stop": silences speech if playing, otherwise stops research.
     Stop,
-    /// "stop talking", "quiet", "never mind".
+    /// "stop speaking" / "stop reading": silences the current speech only.
     StopSpeaking,
     /// "explain this"; carries the cleaned original prompt.
     Explain(String),
@@ -132,11 +134,34 @@ pub enum VoiceCommand {
     Note(String),
     /// Anything else: a research query / question.
     Query(String),
+    /// "open it" / "show me this page".
+    OpenSource,
+    /// "go back" / "previous".
+    PreviousSource,
+    /// "where are we" / "how many left".
+    Status,
+    /// "read my highlights".
+    ReadHighlights,
+    /// "say that again" / "repeat".
+    Repeat,
+    /// "help" / "what can I say".
+    Help,
+    /// "cancel" / "never mind": stop listening or speaking, research keeps running.
+    Cancel,
+    /// "be quiet" / "stop talking": no speech for the rest of the session.
+    Mute,
+    /// "you can talk again".
+    Unmute,
+    /// A plain question while sources are still being discovered (a spoken hint, no action).
+    StillSearching,
     /// Nothing intelligible was said.
     Empty,
 }
 
-const NOUNS: [&str; 7] = ["source", "one", "page", "result", "article", "link", "item"];
+const NOUNS: [&str; 14] = [
+    "source", "one", "page", "result", "article", "link", "item",
+    "queue", "tab", "site", "website", "url", "document", "paper",
+];
 
 fn is_filler(w: &str) -> bool {
     let all = |s: &str, c: char| !s.is_empty() && s.chars().all(|x| x == c);
@@ -212,22 +237,60 @@ fn normalize_words(text: &str) -> Vec<String> {
 
 fn is_save_highlight(w: &[&str]) -> bool {
     match w {
-        ["highlight"] => true,
-        ["save" | "highlight", "this" | "that" | "it"] => true,
-        ["save" | "keep" | "bookmark" | "capture" | "add", mid @ .., "highlight"] => {
+        ["highlight"] | ["capture"] => true,
+        ["save" | "highlight" | "capture", "this" | "that" | "it"] => true,
+        ["bookmark", "this" | "it"] => true,
+        ["bookmark", "this" | "it", noun] if NOUNS.contains(noun) => true,
+        ["save" | "keep" | "bookmark" | "capture" | "add", mid @ .., "highlight" | "quote"] => {
             mid.iter().all(|m| matches!(*m, "this" | "that" | "the" | "a" | "as"))
+        }
+        ["highlight" | "capture", mid @ .., noun]
+            if (NOUNS.contains(noun)
+                || matches!(*noun, "quote" | "passage" | "text" | "selection" | "paragraph" | "section"))
+                && mid.iter().all(|m| matches!(*m, "this" | "that" | "the" | "current")) =>
+        {
+            true
         }
         _ => false,
     }
 }
 
 fn is_next(w: &[&str]) -> bool {
-    if w == ["move", "on"] {
+    if matches!(
+        w,
+        ["move", "on"]
+            | ["continue"]
+            | ["i", "read", "this" | "it" | "that"]
+            | ["i've", "read", "this" | "it" | "that"]
+            | ["done", "with", "this" | "it" | "that"]
+            | ["i'm", "done", "with", "this" | "it" | "that"]
+            | ["done", "reading"]
+            | ["finished", "reading"]
+            | ["i", "finished", "reading"]
+            | ["i'm", "finished", "reading"]
+            | ["next", "in", "queue"]
+            | ["next", "in", "the", "queue"]
+    ) {
         return true;
+    }
+    if let ["i" | "i've", "read", "this" | "the", noun] = w {
+        if NOUNS.contains(noun) {
+            return true;
+        }
+    }
+    if let ["done" | "finished" | "through", "with", "this" | "the", noun] = w {
+        if NOUNS.contains(noun) {
+            return true;
+        }
+    }
+    if let ["i'm", "done" | "finished", "with", "this" | "the", noun] = w {
+        if NOUNS.contains(noun) {
+            return true;
+        }
     }
     let mut i = 0;
     match w.first() {
-        Some(&("go" | "move" | "skip" | "switch" | "jump")) => {
+        Some(&("go" | "move" | "skip" | "switch" | "jump" | "continue")) => {
             i = 1;
             if w.get(i) == Some(&"on") {
                 i += 1;
@@ -251,7 +314,7 @@ fn is_next(w: &[&str]) -> bool {
         return false;
     }
     i += 1;
-    if i < w.len() && NOUNS[..6].contains(&w[i]) {
+    if i < w.len() && NOUNS.contains(&w[i]) {
         i += 1;
     }
     i == w.len()
@@ -259,9 +322,18 @@ fn is_next(w: &[&str]) -> bool {
 
 fn is_skip(w: &[&str]) -> bool {
     match w {
-        ["skip"] | ["skip", "it" | "this" | "that"] => true,
-        ["skip", mid @ .., noun] => {
-            NOUNS[..6].contains(noun)
+        ["skip"]
+        | ["skip", "it" | "this" | "that"]
+        | ["pass"]
+        | ["pass", "on", "this" | "that" | "it"]
+        | ["not", "relevant"]
+        | ["this" | "that" | "it" | "it's" | "that's", "not", "relevant"]
+        | ["this" | "that" | "it", "is", "not", "relevant"]
+        | ["irrelevant"]
+        | ["ignore"]
+        | ["ignore", "it" | "this" | "that"] => true,
+        ["skip" | "ignore", mid @ .., noun] => {
+            NOUNS.contains(noun)
                 && mid.iter().all(|m| matches!(*m, "this" | "that" | "the" | "current"))
         }
         _ => false,
@@ -270,6 +342,7 @@ fn is_skip(w: &[&str]) -> bool {
 
 fn is_stop_research(w: &[&str]) -> bool {
     match w {
+        ["abort"] | ["abort", "it" | "this" | "that"] => true,
         ["stop" | "cancel" | "end" | "abort", mid @ .., "research" | "researching" | "search" | "searching" | "session"] => {
             mid.iter().all(|m| matches!(*m, "the" | "this" | "that" | "my" | "current"))
         }
@@ -278,28 +351,138 @@ fn is_stop_research(w: &[&str]) -> bool {
 }
 
 fn is_stop_speaking(w: &[&str]) -> bool {
+    matches!(w, ["stop", "speaking" | "reading"] | ["hush"])
+}
+
+fn is_cancel(w: &[&str]) -> bool {
+    matches!(w, ["cancel"] | ["never", "mind"] | ["nevermind"] | ["forget", "it"])
+}
+
+fn is_mute(w: &[&str]) -> bool {
     matches!(
         w,
-        ["stop", "talking" | "speaking" | "reading"]
-            | ["quiet"]
-            | ["be", "quiet"]
-            | ["never", "mind"]
-            | ["nevermind"]
-            | ["cancel"]
+        ["stop", "talking"] | ["be", "quiet"] | ["quiet"] | ["mute"] | ["shut", "up"] | ["mute", "yourself"]
     )
 }
 
-fn is_explain(w: &[&str]) -> bool {
-    if matches!(w, ["what", "does", "this" | "that", "mean"]) {
+fn is_unmute(w: &[&str]) -> bool {
+    matches!(
+        w,
+        ["unmute"]
+            | ["you", "can", "talk" | "speak", "again"]
+            | ["talk" | "speak", "again"]
+            | ["start", "talking" | "speaking"]
+            | ["you", "can", "talk" | "speak"]
+    )
+}
+
+fn is_status(w: &[&str]) -> bool {
+    matches!(
+        w,
+        ["where", "are", "we"]
+            | ["where", "am", "i"]
+            | ["status"]
+            | ["status", "update"]
+            | ["progress"]
+            | ["what's" | "whats", "the", "status" | "progress"]
+            | ["what", "is", "the", "status" | "progress"]
+            | ["how", "far", "along", "are", "we"]
+            | ["how", "many", "to", "go"]
+            | ["what's" | "whats", "left"]
+    ) || matches!(w, ["how", "many", .., "left" | "remaining" | "more"])
+}
+
+fn is_read_highlights(w: &[&str]) -> bool {
+    matches!(w, ["what", "are", "my", "highlights"] | ["what", "did", "i", "save"] | ["my", "highlights"])
+        || matches!(
+            w,
+            ["read" | "list", mid @ .., "highlights" | "highlight"]
+                if mid.iter().all(|m| matches!(*m, "my" | "the" | "back" | "me" | "all" | "saved" | "out"))
+        )
+}
+
+fn is_repeat(w: &[&str]) -> bool {
+    matches!(
+        w,
+        ["repeat"]
+            | ["repeat", "that" | "it"]
+            | ["say", "that" | "it", "again"]
+            | ["say", "again"]
+            | ["what", "did", "you", "say"]
+            | ["pardon"]
+            | ["come", "again"]
+    )
+}
+
+fn is_help(w: &[&str]) -> bool {
+    matches!(
+        w,
+        ["help"]
+            | ["help", "me"]
+            | ["commands"]
+            | ["options"]
+            | ["what", "can", "i", "say" | "do"]
+            | ["what", "do", "i", "say"]
+            | ["what", "can", "you", "do"]
+            | ["what", "are", "my", "options"]
+            | ["what", "are", "the", "commands"]
+    )
+}
+
+fn is_previous(w: &[&str]) -> bool {
+    if matches!(w, ["back"] | ["go", "back"] | ["go", "back", "one"] | ["previous"] | ["prior"]) {
         return true;
     }
-    if w == ["what", "is", "this", "about"] || w == ["what's", "this", "about"] {
-        return true;
+    let mut i = 0;
+    if matches!(w.first(), Some(&("go" | "move" | "switch" | "jump" | "open" | "show" | "take"))) {
+        i = 1;
+        if w.get(i) == Some(&"me") {
+            i += 1;
+        }
+        if w.get(i) == Some(&"back") {
+            i += 1;
+        }
+        if w.get(i) == Some(&"to") {
+            i += 1;
+        }
     }
-    if w.first() != Some(&"explain") {
+    if w.get(i) == Some(&"the") {
+        i += 1;
+    }
+    if !matches!(w.get(i), Some(&("previous" | "prior"))) {
         return false;
     }
-    let mut i = 1;
+    i += 1;
+    if i < w.len() && NOUNS.contains(&w[i]) {
+        i += 1;
+    }
+    i == w.len()
+}
+
+fn is_open_source(w: &[&str]) -> bool {
+    let [verb, rest @ ..] = w else { return false };
+    if !matches!(*verb, "open" | "show" | "load") {
+        return false;
+    }
+    let rest = rest.strip_prefix(&["me"]).unwrap_or(rest);
+    match rest {
+        ["it" | "this" | "that"] => true,
+        [det @ .., noun] => {
+            !det.is_empty()
+                && NOUNS.contains(noun)
+                && det.iter().all(|d| matches!(*d, "this" | "that" | "the" | "current" | "active"))
+        }
+        [] => false,
+    }
+}
+
+/// `allow_bare` accepts a tail with no target ("explain again"); "tell me about again" is nonsense.
+fn is_deictic_target(w: &[&str], allow_bare: bool) -> bool {
+    const EXPLAIN_NOUNS: [&str; 11] = [
+        "source", "page", "article", "paragraph", "highlight", "passage", "section", "part",
+        "quote", "text", "selection",
+    ];
+    let mut i = 0;
     if matches!(w.get(i), Some(&("this" | "that" | "it"))) {
         i += 1;
     }
@@ -307,20 +490,45 @@ fn is_explain(w: &[&str]) -> bool {
     while j < w.len() && matches!(w[j], "the" | "this" | "that" | "current" | "active" | "latest" | "last" | "saved") {
         j += 1;
     }
-    const EXPLAIN_NOUNS: [&str; 11] = [
-        "source", "page", "article", "paragraph", "highlight", "passage", "section", "part",
-        "quote", "text", "selection",
-    ];
-    if j < w.len() && (EXPLAIN_NOUNS.contains(&w[j]) || w[j] == "one") {
+    if j < w.len() && (EXPLAIN_NOUNS.contains(&w[j]) || NOUNS.contains(&w[j])) {
         i = j + 1;
     }
+    let consumed = i > 0;
     if w[i..].starts_with(&["to", "me"]) {
         i += 2;
     }
-    matches!(
-        &w[i..],
-        [] | ["again" | "briefly" | "simply" | "more"] | ["in", "simple", "terms"] | ["in", "plain", "english"]
-    )
+    let tail = &w[i..];
+    match tail {
+        [] => consumed,
+        ["again" | "briefly" | "simply" | "more"] | ["in", "simple", "terms"] | ["in", "plain", "english"] => {
+            consumed || allow_bare
+        }
+        _ => false,
+    }
+}
+
+fn is_explain(w: &[&str]) -> bool {
+    if matches!(
+        w,
+        ["what", "does", "this" | "that", "mean"]
+            | ["what", "is", "this" | "that"]
+            | ["what's", "this" | "that"]
+            | ["what", "is", "this", "about"]
+            | ["what's", "this", "about"]
+            | ["summarize"]
+            | ["give", "me", "a", "summary"]
+            | ["tell", "me", "more"]
+    ) {
+        return true;
+    }
+    if let Some(rest) = w.strip_prefix(&["explain"]).or_else(|| w.strip_prefix(&["summarize"])) {
+        return is_deictic_target(rest, true);
+    }
+    if let Some(rest) = w.strip_prefix(&["tell", "me", "about"]) {
+        return is_deictic_target(rest, false);
+    }
+    // why/how questions are routed by `parse_conversational_command` (they need a session).
+    false
 }
 
 /// Remove "(background noise)" / "[music]" annotations and collapse whitespace.
@@ -397,10 +605,40 @@ fn strip_edge_punctuation(text: &str) -> String {
     t.trim_end_matches(['.', '!', '?']).trim().to_string()
 }
 
+/// Spoken prefixes that start a new research job, longest first within a shared stem.
+const RESEARCH_PREFIXES: [&str; 13] = [
+    "research",
+    "new search for",
+    "new search on",
+    "new search",
+    "search for",
+    "search on",
+    "search",
+    "find sources on",
+    "find sources about",
+    "find sources for",
+    "find sources",
+    "look up",
+    "investigate",
+];
+
+const NOTE_PREFIXES: [&str; 8] = [
+    "take a note",
+    "make a note",
+    "add a note",
+    "add note",
+    "write a note",
+    "write down",
+    "jot down",
+    "note",
+];
+
 fn parse_research(raw: &str) -> Option<VoiceCommand> {
     let unprefixed = strip_polite(raw);
-    let rest = strip_prefix_ci(unprefixed, "research")?;
-    if !rest.starts_with(char::is_whitespace) || rest.trim().is_empty() {
+    let rest = RESEARCH_PREFIXES
+        .iter()
+        .find_map(|p| strip_prefix_ci(unprefixed, p).filter(|r| r.starts_with(char::is_whitespace)))?;
+    if rest.trim().is_empty() {
         return None;
     }
     // "Research shows X, is that true?" is a question about research.
@@ -437,7 +675,7 @@ fn parse_research(raw: &str) -> Option<VoiceCommand> {
 
 fn parse_note(raw: &str) -> Option<VoiceCommand> {
     let unprefixed = strip_polite(raw);
-    for prefix in ["take a note", "make a note", "add a note", "note"] {
+    for prefix in NOTE_PREFIXES {
         if let Some(rest) = strip_prefix_ci(unprefixed, prefix) {
             if rest.starts_with(|c: char| c.is_whitespace() || c == ':' || c == ',') {
                 let body = rest.trim_start_matches(|c: char| c.is_whitespace() || c == ':' || c == ',');
@@ -455,17 +693,90 @@ fn parse_note(raw: &str) -> Option<VoiceCommand> {
     None
 }
 
-/// Deterministic voice command router. Known commands map to actions; unknown speech
-/// becomes a [`VoiceCommand::Query`]. Pure.
-///
-/// ```
-/// use dice::voice::{parse_command, VoiceCommand};
-/// assert_eq!(parse_command("Next source."), VoiceCommand::NextSource);
-/// assert_eq!(parse_command("note buy milk"), VoiceCommand::Note("buy milk".into()));
-/// ```
-pub fn parse_command(transcript: &str) -> VoiceCommand {
-    let raw = strip_audio_tags(transcript);
-    let owned = normalize_words(&raw);
+fn is_hesitation_word(word: &str) -> bool {
+    let lower = word.to_lowercase();
+    let trimmed = lower.trim_matches(|c: char| !c.is_alphanumeric());
+    if matches!(trimmed, "wait" | "actually") {
+        return true;
+    }
+    let all = |s: &str, c: char| !s.is_empty() && s.chars().all(|x| x == c);
+    let split = |a: char, b: char| {
+        let n = trimmed.chars().take_while(|&c| c == a).count();
+        n > 0 && all(&trimmed[n..], b)
+    };
+    split('u', 'm') || split('u', 'h')
+}
+
+/// True when the words gathered so far already start a research or note body; hesitation
+/// words inside such a body ("research how to wait for locks") are content, not noise.
+fn starts_body(buf: &[&str]) -> bool {
+    let joined = buf.join(" ");
+    let un = strip_polite(&joined);
+    RESEARCH_PREFIXES.iter().chain(NOTE_PREFIXES.iter()).any(|p| {
+        strip_prefix_ci(un, p)
+            .is_some_and(|rest| rest.is_empty() || rest.starts_with(|c: char| c.is_whitespace() || c == ',' || c == ':'))
+    })
+}
+
+/// Splits on sentence punctuation that is followed by whitespace or end of input
+/// ("Node.js" and "3.5" stay whole), then on hesitation words at clause start.
+fn split_clauses(raw: &str) -> Vec<String> {
+    let chars: Vec<char> = raw.chars().collect();
+    let mut sentences = Vec::new();
+    let mut start = 0;
+    for i in 0..chars.len() {
+        let boundary = matches!(chars[i], '.' | '!' | '?' | ';')
+            && (i + 1 == chars.len() || chars[i + 1].is_whitespace());
+        if boundary {
+            let seg: String = chars[start..i].iter().collect();
+            if !seg.trim().is_empty() {
+                sentences.push(seg);
+            }
+            start = i + 1;
+        }
+    }
+    if start < chars.len() {
+        let seg: String = chars[start..].iter().collect();
+        if !seg.trim().is_empty() {
+            sentences.push(seg);
+        }
+    }
+
+    let mut clauses = Vec::new();
+    for seg in sentences {
+        let tokens: Vec<&str> = seg.split_whitespace().collect();
+        let mut buf: Vec<&str> = Vec::new();
+        let mut at_start = true;
+        let mut i = 0;
+        while i < tokens.len() {
+            let tok = tokens[i];
+            if at_start && !starts_body(&buf) {
+                let i_mean = tok.eq_ignore_ascii_case("i")
+                    && tokens
+                        .get(i + 1)
+                        .is_some_and(|n| n.trim_matches(|c: char| !c.is_alphanumeric()).eq_ignore_ascii_case("mean"));
+                if i_mean || is_hesitation_word(tok) {
+                    if !buf.is_empty() {
+                        clauses.push(buf.join(" "));
+                        buf.clear();
+                    }
+                    i += if i_mean { 2 } else { 1 };
+                    continue;
+                }
+            }
+            buf.push(tok);
+            at_start = tok.ends_with(',');
+            i += 1;
+        }
+        if !buf.is_empty() {
+            clauses.push(buf.join(" "));
+        }
+    }
+    clauses
+}
+
+fn parse_clause(raw: &str) -> VoiceCommand {
+    let owned = normalize_words(raw);
     let w: Vec<&str> = owned.iter().map(String::as_str).collect();
     if w.is_empty() {
         return VoiceCommand::Empty;
@@ -476,6 +787,12 @@ pub fn parse_command(transcript: &str) -> VoiceCommand {
     if is_next(&w) {
         return VoiceCommand::NextSource;
     }
+    if is_previous(&w) {
+        return VoiceCommand::PreviousSource;
+    }
+    if is_open_source(&w) {
+        return VoiceCommand::OpenSource;
+    }
     if is_skip(&w) {
         return VoiceCommand::SkipSource;
     }
@@ -485,16 +802,79 @@ pub fn parse_command(transcript: &str) -> VoiceCommand {
     if matches!(w.as_slice(), ["stop"] | ["stop", "it" | "that" | "this"]) {
         return VoiceCommand::Stop;
     }
+    if is_cancel(&w) {
+        return VoiceCommand::Cancel;
+    }
+    if is_unmute(&w) {
+        return VoiceCommand::Unmute;
+    }
+    if is_mute(&w) {
+        return VoiceCommand::Mute;
+    }
     if is_stop_speaking(&w) {
         return VoiceCommand::StopSpeaking;
     }
-    if is_explain(&w) {
-        return VoiceCommand::Explain(strip_edge_punctuation(&raw));
+    if is_status(&w) {
+        return VoiceCommand::Status;
     }
-    if let Some(n) = parse_note(&raw) {
+    if is_read_highlights(&w) {
+        return VoiceCommand::ReadHighlights;
+    }
+    if is_repeat(&w) {
+        return VoiceCommand::Repeat;
+    }
+    if is_help(&w) {
+        return VoiceCommand::Help;
+    }
+    if is_explain(&w) {
+        return VoiceCommand::Explain(strip_edge_punctuation(raw));
+    }
+    if let Some(n) = parse_note(raw) {
         return n;
     }
-    parse_research(&raw).unwrap_or_else(|| VoiceCommand::Query(strip_edge_punctuation(&raw)))
+    parse_research(raw).unwrap_or_else(|| VoiceCommand::Query(strip_edge_punctuation(raw)))
+}
+
+/// Deterministic voice command router. Known commands map to actions; unknown speech
+/// becomes a [`VoiceCommand::Query`]. The decision is made on the FINAL non-empty clause,
+/// so "Skip this. Why is the sky blue?" is a question, not a skip. Pure.
+///
+/// ```
+/// use dice::voice::{parse_command, VoiceCommand};
+/// assert_eq!(parse_command("Next source."), VoiceCommand::NextSource);
+/// assert_eq!(parse_command("note buy milk"), VoiceCommand::Note("buy milk".into()));
+/// ```
+pub fn parse_command(transcript: &str) -> VoiceCommand {
+    let raw = strip_audio_tags(transcript);
+    let parsed: Vec<VoiceCommand> = split_clauses(&raw)
+        .iter()
+        .map(|c| parse_clause(c))
+        .filter(|c| *c != VoiceCommand::Empty)
+        .collect();
+    let Some(last) = parsed.last() else {
+        return VoiceCommand::Empty;
+    };
+    if parsed.iter().all(|c| matches!(c, VoiceCommand::Query(_))) {
+        let full = strip_edge_punctuation(&raw);
+        return if full.is_empty() { VoiceCommand::Empty } else { VoiceCommand::Query(full) };
+    }
+    last.clone()
+}
+
+/// Session-aware conversational command parser. Explicit commands (including "research X",
+/// "find sources on X", "look up X", "new search X") always win. Plain questions go to
+/// [`VoiceCommand::Explain`] while a source is available to talk about (`Reviewing` or
+/// `AwaitingReview`), get a [`VoiceCommand::StillSearching`] hint during `Discovering`, and
+/// otherwise stay a [`VoiceCommand::Query`] (a new research).
+pub fn parse_conversational_command(text: &str, state: ResearchState) -> VoiceCommand {
+    match parse_command(text) {
+        VoiceCommand::Query(q) => match state {
+            ResearchState::Reviewing | ResearchState::AwaitingReview => VoiceCommand::Explain(q),
+            ResearchState::Discovering => VoiceCommand::StillSearching,
+            _ => VoiceCommand::Query(q),
+        },
+        other => other,
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -1198,9 +1578,10 @@ mod tests {
         assert_eq!(parse_command("Stop it."), VoiceCommand::Stop);
         assert_eq!(parse_command("stop the research"), VoiceCommand::StopResearch);
         assert_eq!(parse_command("cancel session"), VoiceCommand::StopResearch);
-        assert_eq!(parse_command("stop talking"), VoiceCommand::StopSpeaking);
-        assert_eq!(parse_command("never mind"), VoiceCommand::StopSpeaking);
-        assert_eq!(parse_command("be quiet"), VoiceCommand::StopSpeaking);
+        assert_eq!(parse_command("stop speaking"), VoiceCommand::StopSpeaking);
+        assert_eq!(parse_command("stop talking"), VoiceCommand::Mute);
+        assert_eq!(parse_command("never mind"), VoiceCommand::Cancel);
+        assert_eq!(parse_command("be quiet"), VoiceCommand::Mute);
     }
 
     #[test]
@@ -1245,6 +1626,125 @@ mod tests {
         assert_eq!(parse_command("research is hard"), q("research is hard"));
         assert_eq!(parse_command("research"), q("research"));
         assert_eq!(parse_command("What is the capital of France?"), q("What is the capital of France"));
+    }
+
+
+    #[test]
+    fn final_clause_decides() {
+        assert_eq!(parse_command("Skip this. Why is the sky blue?"), q("Why is the sky blue"));
+        assert_eq!(parse_command("Why is the sky blue? Skip this."), VoiceCommand::SkipSource);
+        assert_eq!(parse_command("Next. Thanks."), VoiceCommand::NextSource);
+        assert_eq!(parse_command("uh, I mean skip"), VoiceCommand::SkipSource);
+        assert_eq!(parse_command("Next. Wait, I mean skip."), VoiceCommand::SkipSource);
+        assert_eq!(parse_command("next, uh, skip"), VoiceCommand::SkipSource);
+        assert_eq!(parse_command("What is Rust? And why is it fast?"), q("What is Rust? And why is it fast"));
+    }
+
+    #[test]
+    fn dots_inside_words_do_not_split() {
+        assert_eq!(parse_command("research Node.js"), VoiceCommand::Research("Node.js".into()));
+        assert_eq!(parse_command("research Python 3.12 performance"), VoiceCommand::Research("Python 3.12 performance".into()));
+        assert_eq!(parse_command("Research Node.js. Thanks."), VoiceCommand::Research("Node.js".into()));
+    }
+
+    #[test]
+    fn hesitations_only_at_clause_start_and_never_in_bodies() {
+        assert_eq!(
+            parse_command("research how to wait for locks"),
+            VoiceCommand::Research("how to wait for locks".into())
+        );
+        assert_eq!(
+            parse_command("research actually useful rust patterns"),
+            VoiceCommand::Research("actually useful rust patterns".into())
+        );
+        assert_eq!(parse_command("note wait for the second paper"), VoiceCommand::Note("wait for the second paper".into()));
+        assert_eq!(parse_command("research cats, wait, dogs"), VoiceCommand::Research("cats, wait, dogs".into()));
+        assert_eq!(parse_command("wait, research dogs"), VoiceCommand::Research("dogs".into()));
+        assert_eq!(parse_command("so I mean it"), q("so I mean it"));
+    }
+
+    #[test]
+    fn explain_variants_without_target() {
+        let e = |s: &str| VoiceCommand::Explain(s.into());
+        assert_eq!(parse_command("explain again"), e("explain again"));
+        assert_eq!(parse_command("explain more"), e("explain more"));
+        assert_eq!(parse_command("explain briefly"), e("explain briefly"));
+        assert_eq!(parse_command("explain in simple terms"), e("explain in simple terms"));
+        assert_eq!(parse_command("explain this again"), e("explain this again"));
+        assert_eq!(parse_command("explain"), q("explain"));
+        assert_eq!(parse_command("explain quantum computing"), q("explain quantum computing"));
+    }
+
+    #[test]
+    fn new_intents() {
+        for s in ["open it", "show me this page", "open this source"] {
+            assert_eq!(parse_command(s), VoiceCommand::OpenSource, "{s}");
+        }
+        for s in ["go back", "previous", "previous source", "go to the previous one"] {
+            assert_eq!(parse_command(s), VoiceCommand::PreviousSource, "{s}");
+        }
+        for s in ["where are we", "what's the status", "how many left", "how many sources are left"] {
+            assert_eq!(parse_command(s), VoiceCommand::Status, "{s}");
+        }
+        for s in ["read my highlights", "read the highlights"] {
+            assert_eq!(parse_command(s), VoiceCommand::ReadHighlights, "{s}");
+        }
+        for s in ["say that again", "repeat", "repeat that"] {
+            assert_eq!(parse_command(s), VoiceCommand::Repeat, "{s}");
+        }
+        for s in ["what can I say", "help", "what can you do"] {
+            assert_eq!(parse_command(s), VoiceCommand::Help, "{s}");
+        }
+        assert_eq!(parse_command("cancel"), VoiceCommand::Cancel);
+        assert_eq!(parse_command("Never mind."), VoiceCommand::Cancel);
+        assert_eq!(parse_command("be quiet"), VoiceCommand::Mute);
+        assert_eq!(parse_command("stop talking"), VoiceCommand::Mute);
+        assert_eq!(parse_command("you can talk again"), VoiceCommand::Unmute);
+        assert_eq!(parse_command("unmute"), VoiceCommand::Unmute);
+        // near-misses stay questions / other intents
+        assert_eq!(parse_command("open source software licenses"), q("open source software licenses"));
+        assert_eq!(parse_command("next"), VoiceCommand::NextSource);
+        assert_eq!(parse_command("cancel session"), VoiceCommand::StopResearch);
+    }
+
+    #[test]
+    fn new_research_phrases() {
+        let r = |s: &str| VoiceCommand::Research(s.into());
+        assert_eq!(parse_command("find sources on solar panels"), r("solar panels"));
+        assert_eq!(parse_command("look up quantum dots"), r("quantum dots"));
+        assert_eq!(parse_command("investigate fusion power"), r("fusion power"));
+        assert_eq!(parse_command("search rust async"), r("rust async"));
+        assert_eq!(parse_command("new search graph databases"), r("graph databases"));
+        assert_eq!(parse_command("research tides"), r("tides"));
+    }
+
+    #[test]
+    fn conversational_routing_matrix() {
+        use ResearchState as S;
+        let route = |t: &str, st: S| parse_conversational_command(t, st);
+        let new_research = [
+            "find sources on X", "look up X", "investigate X", "search X", "new search X", "research X",
+        ];
+        for st in [S::Idle, S::Discovering, S::AwaitingReview, S::Reviewing, S::Completed, S::Failed, S::Cancelled] {
+            for t in new_research {
+                assert_eq!(route(t, st), VoiceCommand::Research("X".into()), "{t} in {st:?}");
+            }
+            assert_eq!(route("next", st), VoiceCommand::NextSource);
+            assert_eq!(route("help", st), VoiceCommand::Help);
+        }
+        // why/how + pronoun: explain only with a source to talk about
+        assert_eq!(route("why is this important?", S::Reviewing), VoiceCommand::Explain("why is this important".into()));
+        assert_eq!(route("why is this important?", S::AwaitingReview), VoiceCommand::Explain("why is this important".into()));
+        assert_eq!(route("why is this important?", S::Discovering), VoiceCommand::StillSearching);
+        assert_eq!(route("why is this important?", S::Idle), q("why is this important"));
+        assert_eq!(route("why is this important?", S::Completed), q("why is this important"));
+        // no session: why/how without or with nouns starts research
+        assert_eq!(route("how does a message queue work?", S::Idle), q("how does a message queue work"));
+        assert_eq!(route("how does a message queue work?", S::Completed), q("how does a message queue work"));
+        // plain questions
+        assert_eq!(route("what is the capital of France?", S::Reviewing), VoiceCommand::Explain("what is the capital of France".into()));
+        assert_eq!(route("what is the capital of France?", S::Discovering), VoiceCommand::StillSearching);
+        assert_eq!(route("what is the capital of France?", S::Idle), q("what is the capital of France"));
     }
 
     #[test]
@@ -1384,5 +1884,79 @@ mod tests {
     fn audio_tags_stripped() {
         assert_eq!(strip_audio_tags("(noise) hello [music] world"), "hello world");
         assert_eq!(strip_audio_tags("keep (this 1)"), "keep (this 1)");
+    }
+
+    #[test]
+    fn conversational_and_self_corrected_commands() {
+        assert_eq!(
+            parse_command("Move on to the next queue. Uh, move on to the next page. I read this page."),
+            VoiceCommand::NextSource
+        );
+        assert_eq!(
+            parse_command("Highlight this. Wait, actually skip this."),
+            VoiceCommand::SkipSource
+        );
+        assert_eq!(
+            parse_command("Skip this, I mean save highlight."),
+            VoiceCommand::SaveHighlight
+        );
+        assert_eq!(parse_command("next in queue"), VoiceCommand::NextSource);
+        assert_eq!(parse_command("go to the next tab"), VoiceCommand::NextSource);
+        assert_eq!(parse_command("move to next website"), VoiceCommand::NextSource);
+        assert_eq!(parse_command("done with this paper"), VoiceCommand::NextSource);
+        assert_eq!(parse_command("finished reading"), VoiceCommand::NextSource);
+        assert_eq!(parse_command("continue"), VoiceCommand::NextSource);
+
+        assert_eq!(parse_command("skip this"), VoiceCommand::SkipSource);
+        assert_eq!(parse_command("pass"), VoiceCommand::SkipSource);
+        assert_eq!(parse_command("not relevant"), VoiceCommand::SkipSource);
+        assert_eq!(parse_command("ignore this"), VoiceCommand::SkipSource);
+
+        assert_eq!(parse_command("highlight this"), VoiceCommand::SaveHighlight);
+        assert_eq!(parse_command("save quote"), VoiceCommand::SaveHighlight);
+        assert_eq!(parse_command("bookmark this"), VoiceCommand::SaveHighlight);
+        assert_eq!(parse_command("capture this"), VoiceCommand::SaveHighlight);
+
+        assert_eq!(parse_command("add note check the citations"), VoiceCommand::Note("check the citations".into()));
+        assert_eq!(parse_command("write down that the sample size is small"), VoiceCommand::Note("the sample size is small".into()));
+
+        assert_eq!(parse_command("abort"), VoiceCommand::StopResearch);
+        assert_eq!(parse_command("cancel research"), VoiceCommand::StopResearch);
+
+        assert_eq!(
+            parse_command("summarize this page"),
+            VoiceCommand::Explain("summarize this page".into())
+        );
+        assert_eq!(
+            parse_command("what is this"),
+            VoiceCommand::Explain("what is this".into())
+        );
+        assert_eq!(
+            parse_command("tell me about this document"),
+            VoiceCommand::Explain("tell me about this document".into())
+        );
+    }
+
+    #[test]
+    fn conversational_command_respects_session_state() {
+        use ResearchState as S;
+        assert_eq!(
+            parse_conversational_command("why does this battery degrade faster?", S::Idle),
+            q("why does this battery degrade faster")
+        );
+        assert_eq!(parse_conversational_command("explain quantum computing", S::Idle), q("explain quantum computing"));
+        assert_eq!(
+            parse_conversational_command("explain quantum computing", S::Reviewing),
+            VoiceCommand::Explain("explain quantum computing".into())
+        );
+        assert_eq!(
+            parse_conversational_command("how does lithium plating work?", S::Reviewing),
+            VoiceCommand::Explain("how does lithium plating work".into())
+        );
+        assert_eq!(
+            parse_conversational_command("search for solid state batteries", S::Reviewing),
+            VoiceCommand::Research("solid state batteries".into())
+        );
+        assert_eq!(parse_conversational_command("skip this", S::Reviewing), VoiceCommand::SkipSource);
     }
 }

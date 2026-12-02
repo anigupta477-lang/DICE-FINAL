@@ -75,8 +75,7 @@ impl Supervisor {
             g.child.take()
         });
         if let Some(mut child) = child {
-            let _ = child.kill();
-            let _ = child.wait();
+            terminate_child(&mut child);
         }
     }
 
@@ -204,10 +203,37 @@ impl Supervisor {
     fn kill_child(&self) {
         let child = self.inner.lock().ok().and_then(|mut g| g.child.take());
         if let Some(mut child) = child {
-            let _ = child.kill();
-            let _ = child.wait();
+            terminate_child(&mut child);
         }
     }
+}
+
+/// On Unix, send SIGTERM and wait briefly for clean exit (e.g. uvicorn lifespan
+/// cleanup) before falling back to SIGKILL.
+fn terminate_child(child: &mut Child) {
+    #[cfg(unix)]
+    {
+        let pid = child.id().to_string();
+        if Command::new("kill")
+            .args(["-TERM", &pid])
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status()
+            .is_ok_and(|s| s.success())
+        {
+            let deadline = Instant::now() + Duration::from_millis(1500);
+            loop {
+                match child.try_wait() {
+                    Ok(Some(_)) | Err(_) => return,
+                    Ok(None) if Instant::now() >= deadline => break,
+                    Ok(None) => std::thread::sleep(Duration::from_millis(50)),
+                }
+            }
+        }
+    }
+    let _ = child.kill();
+    let _ = child.wait();
 }
 
 fn pipe_to_log<R: Read + Send + 'static>(reader: R, name: &'static str, stream: &'static str) {

@@ -9,11 +9,11 @@ from typing import Any
 
 import pytest
 
-from app.adapters.research_engine import EngineCancelledError, OpenedSourceResult
+from app.adapters.research_engine import CapturedSelectionResult, EngineCancelledError, OpenedSourceResult
 from app.agents.gatekeeper.agent import GatekeeperAgent
 from app.config import Settings
 from app.models.jobs import JobRecord
-from app.models.research import DiscoveredSource
+from app.models.research import DiscoveredSource, SourceItem
 from app.orchestration.coordinator import ResearchCoordinator
 from app.orchestration.job_manager import JobManager
 from app.orchestration.lifecycle import (
@@ -475,3 +475,157 @@ async def test_post_discovery_browser_failure_does_not_error_completed_scout(tmp
         if e["type"] == "agent.status" and e["payload"]["agentId"] == "scout_swarm"
     ]
     assert scout_statuses == ["running", "completed"]
+
+
+async def test_synthesis_enabled_does_not_reject_gatekeeper_in_v1_coordinator(tmp_path: Path) -> None:
+    cfg = Settings(
+        _env_file=None,
+        dice_sessions_dir=str(tmp_path / "s"),
+        dice_synthesis_enabled=True,
+        dice_browser_mode="local",
+    )
+    events: list[dict[str, Any]] = []
+
+    async def broadcast(ev: dict[str, Any]) -> None:
+        events.append(ev)
+
+    coord = ResearchCoordinator(
+        settings=cfg,
+        research_engine=_Engine(),  # type: ignore[arg-type]
+        gatekeeper_agent=GatekeeperAgent(cfg, None),
+        broadcast=broadcast,
+        session_store=SessionStore(tmp_path / "s"),
+    )
+    job = JobRecord(request_id="r-synth-on", query="q")
+    task = asyncio.create_task(coord.run(job))
+    await _wait_state(job, "reviewing")
+
+    assert await coord.handle_next_source(job) is None
+    assert await coord.handle_next_source(job) is None
+    await asyncio.wait_for(task, 5)
+
+    assert job.state == "completed"
+    assert _terminals(events) == ["research.completed"]
+    gatekeeper_statuses = [
+        e["payload"]["status"]
+        for e in events
+        if e["type"] == "agent.status" and e["payload"]["agentId"] == "gatekeeper"
+    ]
+    assert gatekeeper_statuses == ["running", "completed"]
+
+
+async def test_recovered_awaiting_review_job_advances_on_next_and_skip_source(tmp_path: Path) -> None:
+    store = SessionStore(tmp_path / "s")
+    for cmd_name in ("next_source", "skip_source"):
+        req_id = f"r-rec-await-{cmd_name}"
+        saved = JobRecord(
+            request_id=req_id,
+            query="q",
+            user_id="local",
+            state="awaiting_review",
+            active_source_id=None,
+            sources=[
+                SourceItem(id="s1", url="https://e1.org", title="S1", domain="e1.org", order=1, status="queued"),
+                SourceItem(id="s2", url="https://e2.org", title="S2", domain="e2.org", order=2, status="queued"),
+            ],
+        )
+        store.save_job(saved, user_id="local")
+
+        cfg = Settings(_env_file=None, dice_sessions_dir=str(tmp_path / "s"), dice_browser_mode="local")
+        events: list[dict[str, Any]] = []
+
+        async def broadcast(ev: dict[str, Any], _events: list[dict[str, Any]] = events) -> None:
+            _events.append(ev)
+
+        coord = ResearchCoordinator(
+            settings=cfg,
+            research_engine=_Engine(),  # type: ignore[arg-type]
+            gatekeeper_agent=GatekeeperAgent(cfg, None),
+            broadcast=broadcast,
+            session_store=store,
+        )
+        jm = JobManager(session_store=store)
+        jm.set_coordinator(coord)
+        recovered = await jm.recover_active_jobs()
+        assert len(recovered) == 1
+        job = recovered[0]
+
+        # save_highlight still requires an active reviewing source
+        hl_err = await jm.save_highlight(req_id)
+        assert hl_err is not None and hl_err["payload"]["code"] == "INVALID_STATE"
+
+        # next_source / skip_source advances recovered awaiting_review into source 0
+        if cmd_name == "next_source":
+            err = await jm.next_source(req_id)
+        else:
+            err = await jm.skip_source(req_id)
+        assert err is None
+        assert job.state == "reviewing"
+        assert job.active_source_id == "s1"
+        assert job.sources[0].status == "reviewing"
+        assert job.browser_session is not None
+
+        # Finish remaining sources to completion
+        assert await jm.next_source(req_id) is None
+        assert job.active_source_id == "s2"
+        assert await jm.next_source(req_id) is None
+        assert job.state == "completed"
+
+
+async def test_recovered_reviewing_job_local_browser_mode_recreates_session(tmp_path: Path) -> None:
+    store = SessionStore(tmp_path / "s")
+    saved = JobRecord(
+        request_id="r-rec-local",
+        query="q",
+        user_id="local",
+        state="reviewing",
+        active_source_id="s1",
+        sources=[
+            SourceItem(id="s1", url="https://e1.org", title="S1", domain="e1.org", order=1, status="reviewing"),
+            SourceItem(id="s2", url="https://e2.org", title="S2", domain="e2.org", order=2, status="queued"),
+        ],
+    )
+    store.save_job(saved, user_id="local")
+
+    class _HighlightBrowser(_Browser):
+        async def capture_selection(self):
+            return CapturedSelectionResult(passage="Captured verbatim passage.")
+
+    class _HighlightEngine(_Engine):
+        def __init__(self) -> None:
+            super().__init__()
+            self.browser = _HighlightBrowser(self)
+
+    cfg = Settings(_env_file=None, dice_sessions_dir=str(tmp_path / "s"), dice_browser_mode="local")
+    events: list[dict[str, Any]] = []
+
+    async def broadcast(ev: dict[str, Any]) -> None:
+        events.append(ev)
+
+    coord = ResearchCoordinator(
+        settings=cfg,
+        research_engine=_HighlightEngine(),  # type: ignore[arg-type]
+        gatekeeper_agent=GatekeeperAgent(cfg, None),
+        broadcast=broadcast,
+        session_store=store,
+    )
+    jm = JobManager(session_store=store)
+    jm.set_coordinator(coord)
+    recovered = await jm.recover_active_jobs()
+    assert len(recovered) == 1
+    job = recovered[0]
+    assert job.browser_session is None
+
+    # save_highlight lazily recreates local browser session instead of BROWSER_UNAVAILABLE
+    assert await jm.save_highlight("r-rec-local", source_id="s1") is None
+    assert job.browser_session is not None
+    assert len(job.highlights) == 1
+    assert job.highlights[0].passage == "Captured verbatim passage."
+
+    # next_source also lazily recreates local browser session if browser_session is None
+    job.browser_session = None
+    assert await jm.next_source("r-rec-local", source_id="s1") is None
+    assert job.browser_session is not None
+    assert job.active_source_id == "s2"
+    assert job.sources[0].status == "reviewed"
+    assert job.sources[1].status == "reviewing"

@@ -6,14 +6,15 @@ use crate::auth;
 use crate::orb::{OrbCanvas, OrbVisual};
 use crate::platform::{self, WorkArea, ORB_SIZE, PANEL_WIDTH};
 use crate::protocol::{
-    self, BackendEvent, BrowserRequest, Command, Research, ResearchState, ValidationStatus,
+    self, BackendEvent, BrowserRequest, Command, HighlightItem, Research, ResearchState, SourceItem, SourceStatus,
+    ValidationStatus,
 };
 use crate::ram::{RamMonitor, RamSnapshot};
 use crate::services;
 use crate::sessions::{self, SessionSummary};
 use crate::supervisor::{ServiceStatus, Supervisor};
 use crate::theme::{self, Connection, VoiceChip, INK, MUTED, SECONDARY};
-use crate::voice::{self, ExplainContext, ExplainReply, Recorder, Speaker, VoiceCommand, VoiceEvent};
+use crate::voice::{self, ExplainContext, ExplainReply, Recorder, SilenceConfig, Speaker, VoiceCommand, VoiceEvent};
 use crate::ws::{self, WsEvent};
 use futures::channel::mpsc;
 use futures::StreamExt;
@@ -34,7 +35,13 @@ const DRAG_THRESHOLD: f32 = 4.0;
 const REOPEN_GUARD: Duration = Duration::from_millis(300);
 const SAVE_INTERVAL: Duration = Duration::from_millis(500);
 const RAM_INTERVAL: Duration = Duration::from_secs(5);
+const JOB_ACTIVE_LINE: &str = "A previous search is still running. Say stop to end it, or keep going.";
 const QUERY_ID: &str = "dice-query";
+/// Offline longer than this (and backend not running) turns the orb to the error state.
+const OFFLINE_ERROR_AFTER: Duration = Duration::from_secs(5);
+/// A one-turn auto-reopened mic gives up after this much silence.
+const REOPEN_NO_SPEECH_MS: u64 = 6000;
+const UNCLEAR_SPEECH: &str = "Sorry, I didn't catch that. Say help for options.";
 const AGENT_IDS: [(&str, &str); 3] = [("scout_swarm", "Scout Swarm"), ("synthesis", "Synthesis"), ("gatekeeper", "Gatekeeper")];
 const FALLBACK_AREA: WorkArea = WorkArea { origin: Point::new(0.0, 0.0), size: Size::new(1440.0, 900.0) };
 
@@ -250,7 +257,30 @@ pub struct App {
     level: f32,
     bands: [f32; 3],
     transcript: Option<String>,
-    voice_reply: Option<String>,
+    /// DICE's line of the last exchange (shown in the panel; cleared on the next transcript).
+    dice_line: Option<String>,
+    /// Research state before the in-flight submit, restored if the backend rejects it as busy.
+    pre_submit: Option<Research>,
+    /// The busy notice is on screen; the adoption that follows must not replace it.
+    busy_notice: bool,
+    /// Last line DICE spoke, for "say that again".
+    last_spoken: Option<String>,
+    /// No speech for the rest of the session ("be quiet").
+    muted: bool,
+    /// Hands-free: reopen the mic once after a prompt that expects an answer.
+    conversation_mode: bool,
+    /// The speech now playing expects an answer; reopen the mic when it ends.
+    reopen_after_speech: bool,
+    /// The current listening turn was reopened automatically (no retry loop on silence).
+    auto_turn: bool,
+    /// Prefix (e.g. "Skipped.") spoken with the next active-source announcement.
+    pending_ack: Option<String>,
+    /// The queue-ready intro already named the first source; skip its ActiveChanged line.
+    suppress_next_active: bool,
+    /// Since when the WebSocket has been down.
+    offline_since: Option<Instant>,
+    /// Shutdown is running off the UI thread.
+    quitting: bool,
     voice_error: Option<String>,
     /// The running job was started by voice, so completion is spoken.
     voice_started: bool,
@@ -272,6 +302,7 @@ pub struct App {
     history_error: Option<String>,
     viewing: Option<Research>,
     session_loading: bool,
+    requested_session_id: Option<String>,
 
     // ram + export
     ram: Arc<Mutex<RamMonitor>>,
@@ -302,6 +333,7 @@ pub enum Message {
     Hotkey,
     // voice
     ToggleListen,
+    ToggleConversation,
     Voice(VoiceEvent),
     Transcribed(Result<String, String>),
     Explained(Result<ExplainReply, String>),
@@ -317,7 +349,7 @@ pub enum Message {
     RefreshHistory,
     HistoryLoaded(Result<Vec<SessionSummary>, String>),
     OpenSession(String),
-    SessionLoaded(Result<Research, String>),
+    SessionLoaded(String, Result<Research, String>),
     CloseSession,
     // ram + export
     RamTick,
@@ -339,6 +371,10 @@ pub enum Message {
     Copy,
     ClosePanel,
     Quit,
+    /// Children are stopped; leave the event loop.
+    ExitNow,
+    /// Re-evaluates the orb while the socket is down (the 5 s grace is time based).
+    OfflineTick,
     /// `DICE_SELFTEST_PANEL=1`: open the panel without a click (headless QA).
     SelfTestToggle,
 }
@@ -407,7 +443,20 @@ pub fn command_for(cmd: &VoiceCommand) -> Option<Command> {
         VoiceCommand::SkipSource => Some(Command::SkipSource),
         VoiceCommand::Note(t) => Some(Command::AddNote { text: t.clone() }),
         VoiceCommand::StopResearch => Some(Command::Stop),
-        VoiceCommand::Stop | VoiceCommand::StopSpeaking | VoiceCommand::Explain(_) | VoiceCommand::Empty => None,
+        VoiceCommand::Stop
+        | VoiceCommand::StopSpeaking
+        | VoiceCommand::Explain(_)
+        | VoiceCommand::OpenSource
+        | VoiceCommand::PreviousSource
+        | VoiceCommand::Status
+        | VoiceCommand::ReadHighlights
+        | VoiceCommand::Repeat
+        | VoiceCommand::Help
+        | VoiceCommand::Cancel
+        | VoiceCommand::Mute
+        | VoiceCommand::Unmute
+        | VoiceCommand::StillSearching
+        | VoiceCommand::Empty => None,
     }
 }
 
@@ -441,6 +490,82 @@ pub fn validation_speech(v: ValidationStatus) -> Option<String> {
         ValidationStatus::Flagged => Some("Validation flagged some items. Please review them.".into()),
         ValidationStatus::Pending | ValidationStatus::Running => None,
     }
+}
+
+/// "Found 5 sources. First up: <title>. Say next, skip, save, or ask me about it."
+pub fn queue_ready_speech(sources: &[SourceItem]) -> String {
+    match sources.first() {
+        None => "I couldn't find any sources.".into(),
+        Some(first) => {
+            let n = sources.len();
+            let noun = if n == 1 { "source" } else { "sources" };
+            format!(
+                "Found {n} {noun}. First up: {}. Say next, skip, save, or ask me about it.",
+                first.title.trim().trim_end_matches('.')
+            )
+        }
+    }
+}
+
+/// "2 of 5: <title>."
+pub fn active_speech(index: usize, total: usize, title: &str) -> String {
+    format!("{index} of {total}: {}.", title.trim().trim_end_matches('.'))
+}
+
+pub fn help_speech() -> &'static str {
+    "You can say: next, skip, save, note followed by your text, explain, read my highlights, \
+     where are we, say that again, be quiet, or research followed by a topic."
+}
+
+/// State + processed/total + highlight count.
+pub fn status_speech(state: ResearchState, processed: usize, total: usize, highlights: usize) -> String {
+    let hl = if highlights == 1 { "highlight" } else { "highlights" };
+    match state {
+        ResearchState::Idle => "Nothing is running. Say research followed by a topic.".into(),
+        ResearchState::Discovering => "Still searching for sources.".into(),
+        _ => format!("{}. {processed} of {total} processed, {highlights} {hl} saved.", state.label()),
+    }
+}
+
+/// Reads up to five highlights, each trimmed to a spoken-length snippet.
+pub fn highlights_speech(highlights: &[HighlightItem]) -> String {
+    if highlights.is_empty() {
+        return "You haven't saved any highlights yet.".into();
+    }
+    let n = highlights.len();
+    let mut out = format!("You have {n} {}.", if n == 1 { "highlight" } else { "highlights" });
+    for (i, h) in highlights.iter().take(5).enumerate() {
+        let mut p: String = h.passage.trim().chars().take(140).collect();
+        if h.passage.trim().chars().count() > 140 {
+            p.push_str("...");
+        }
+        out.push_str(&format!(" {}: {p}.", i + 1));
+    }
+    if n > 5 {
+        out.push_str(" That's the first five.");
+    }
+    out
+}
+
+/// Live hint under the mic button while listening.
+pub fn voice_hint(state: ResearchState) -> &'static str {
+    match state {
+        ResearchState::Reviewing | ResearchState::AwaitingReview => {
+            "next \u{00B7} skip \u{00B7} save \u{00B7} note \u{2026} \u{00B7} explain"
+        }
+        ResearchState::Discovering => "status \u{00B7} stop research \u{00B7} cancel",
+        _ => "Ask anything\u{2026} e.g. research solid state batteries",
+    }
+}
+
+/// Orb error state: the backend is gone, or the socket has been down past the grace period
+/// while the backend process is not running. Routine reconnect backoff is not an error.
+pub fn orb_failed(connected: bool, backend: &ServiceStatus, offline_for: Option<Duration>) -> bool {
+    if connected || matches!(backend, ServiceStatus::Starting) {
+        return false;
+    }
+    matches!(backend, ServiceStatus::Unavailable(_))
+        || (offline_for.is_some_and(|d| d > OFFLINE_ERROR_AFTER) && !matches!(backend, ServiceStatus::Ready { .. }))
 }
 
 fn agent_id_of(raw: &str) -> Option<String> {
@@ -561,7 +686,18 @@ fn boot() -> (App, Task<Message>) {
         level: 0.0,
         bands: [0.0; 3],
         transcript: None,
-        voice_reply: None,
+        dice_line: None,
+        pre_submit: None,
+        busy_notice: false,
+        last_spoken: None,
+        muted: false,
+        conversation_mode: true,
+        reopen_after_speech: false,
+        auto_turn: false,
+        pending_ack: None,
+        suppress_next_active: false,
+        offline_since: None,
+        quitting: false,
         voice_error: None,
         voice_started: false,
         auth_required: None,
@@ -578,6 +714,7 @@ fn boot() -> (App, Task<Message>) {
         history_error: None,
         viewing: None,
         session_loading: false,
+        requested_session_id: None,
         ram: Arc::new(Mutex::new(RamMonitor::new())),
         ram_snapshot: None,
         ram_busy: false,
@@ -613,8 +750,11 @@ fn boot() -> (App, Task<Message>) {
 
 impl App {
     fn recompute_visual(&mut self) {
-        let failed = !matches!(self.ws_state, WsState::Connected)
-            && matches!(self.backend_status, ServiceStatus::Unavailable(_));
+        let offline_for = match self.ws_state {
+            WsState::Offline(_) => self.offline_since.map(|t| t.elapsed()),
+            _ => None,
+        };
+        let failed = orb_failed(self.connected(), &self.backend_status, offline_for);
         let v = OrbVisual::derive(self.listening, self.speaking, self.busy.is_some(), self.research.state, failed);
         if v != self.visual {
             self.visual = v;
@@ -628,7 +768,7 @@ impl App {
     }
 
     fn can_ask(&self) -> bool {
-        self.connected() && !self.research.state.is_active() && !self.query.trim().is_empty()
+        self.connected() && !self.query.trim().is_empty()
     }
 
     fn token(&self) -> Option<String> {
@@ -676,9 +816,12 @@ impl App {
         if self.research.state.is_active() {
             return Err("A research job is already running.".into());
         }
+        self.pre_submit = Some(self.research.clone());
         self.research.begin(protocol::new_id(), query.clone());
         self.agents = default_agents();
         self.voice_started = by_voice;
+        self.pending_ack = None;
+        self.suppress_next_active = false;
         self.view = PanelView::Live;
         self.viewing = None;
         self.export_msg = None;
@@ -687,35 +830,68 @@ impl App {
         Ok(())
     }
 
-    fn speak(&self, text: &str) {
+    /// Records `text` as DICE's line and speaks it unless muted. `expects_answer` re-opens
+    /// the mic once when the speech ends (hands-free mode).
+    fn say(&mut self, text: &str, expects_answer: bool) {
+        self.last_spoken = Some(text.to_string());
+        self.dice_line = Some(text.to_string());
+        self.reopen_after_speech = false;
+        if self.muted {
+            return;
+        }
+        self.reopen_after_speech = expects_answer;
         self.speaker.speak(&http_base(), self.token().as_deref(), text);
     }
 
+    fn speak(&mut self, text: &str) {
+        self.say(text, false);
+    }
+
+    /// Spoken only for voice-driven commands; typed ones just update the panel line.
+    fn reply(&mut self, by_voice: bool, text: &str, expects_answer: bool) {
+        if by_voice {
+            self.say(text, expects_answer);
+        } else {
+            self.dice_line = Some(text.to_string());
+        }
+    }
+
+    /// Mic button / Alt+Space. While DICE speaks this is a barge-in: stop speaking and listen.
     fn toggle_listen(&mut self) -> Task<Message> {
         if self.speaking || self.speaker.is_speaking() {
             self.speaker.stop();
-            return Task::none();
-        }
-        if self.listening {
+            self.speaking = false;
+            self.reopen_after_speech = false;
+        } else if self.listening {
             return self.stop_listening();
         }
         if self.busy.is_some() {
             return Task::none();
         }
+        self.start_listening(false)
+    }
+
+    /// Opens the mic. `auto` is the one-turn hands-free reopen (6 s no-speech timeout, panel untouched).
+    fn start_listening(&mut self, auto: bool) -> Task<Message> {
         self.voice_error = None;
-        self.transcript = None;
-        self.voice_reply = None;
-        match Recorder::start() {
+        self.auto_turn = false;
+        let cfg = SilenceConfig { no_speech_ms: REOPEN_NO_SPEECH_MS, ..SilenceConfig::default() };
+        match Recorder::start_with(cfg) {
             Ok(r) => {
                 self.recorder = Some(r);
                 self.listening = true;
+                self.auto_turn = auto;
                 self.level = 0.0;
                 self.bands = [0.0; 3];
                 self.recompute_visual();
             }
             Err(e) => self.voice_error = Some(e),
         }
-        self.open_panel()
+        if auto {
+            Task::none()
+        } else {
+            self.open_panel()
+        }
     }
 
     fn stop_listening(&mut self) -> Task<Message> {
@@ -729,7 +905,9 @@ impl App {
         let (samples, rate) = rec.stop();
         drop(rec);
         if samples.is_empty() {
-            self.voice_error = Some("No speech captured.".into());
+            if !std::mem::take(&mut self.auto_turn) {
+                self.voice_error = Some("No speech captured.".into());
+            }
             self.recompute_visual();
             return Task::none();
         }
@@ -742,49 +920,161 @@ impl App {
         )
     }
 
-    fn on_transcript(&mut self, text: String) -> Task<Message> {
-        self.busy = None;
+    fn explain_query(&mut self, prompt: &str) -> Task<Message> {
+        self.busy = Some(Busy::Thinking);
         self.recompute_visual();
-        if text.trim().is_empty() {
-            self.voice_error = Some("Didn't catch that.".into());
-            return Task::none();
+        let r = &self.research;
+        let ctx = ExplainContext {
+            request_id: r.request_id.clone(),
+            active_source_title: r.active_source().map(|s| s.title.clone()),
+            active_source_url: r.active_source().map(|s| s.url.clone()),
+            latest_highlight: r.highlights.last().map(|h| h.passage.clone()),
+        };
+        let (base, token, prompt) = (http_base(), self.token(), prompt.to_string());
+        Task::perform(
+            blocking(move || voice::explain(&base, token.as_deref(), &prompt, &ctx)),
+            Message::Explained,
+        )
+    }
+
+    /// No queued source remains after the active one.
+    fn is_last_source(&self) -> bool {
+        let active = self.research.active_source_id.as_deref();
+        !self.research.sources.iter().any(|s| s.status == SourceStatus::Queued && Some(s.id.as_str()) != active)
+    }
+
+    /// Starts a new research job, stopping a running one first.
+    fn start_research(&mut self, q: &str, by_voice: bool) {
+        if self.research.state.is_active() {
+            self.send(&Command::Stop);
+            self.research.state = ResearchState::Cancelled;
         }
-        self.transcript = Some(text.clone());
-        let cmd = voice::parse_command(&text);
+        self.query = q.to_string();
+        if let Err(e) = self.submit(q, by_voice) {
+            self.voice_error = Some(e.clone());
+            self.reply(by_voice, &e, false);
+        }
+    }
+
+    /// "Cancel": stop listening or speaking; research keeps running.
+    fn cancel_voice(&mut self) {
+        self.speaker.stop();
+        self.speaking = false;
+        self.reopen_after_speech = false;
+        self.auto_turn = false;
+        if let Some(rec) = self.recorder.take() {
+            let _ = rec.stop();
+        }
+        self.listening = false;
+        self.level = 0.0;
+        self.bands = [0.0; 3];
+    }
+
+    fn run_voice_command(&mut self, cmd: VoiceCommand, by_voice: bool) -> Task<Message> {
+        let r = &self.research;
         match &cmd {
-            VoiceCommand::Research(q) | VoiceCommand::Query(q) => {
-                self.query = q.clone();
-                if let Err(e) = self.submit(q, true) {
-                    self.voice_error = Some(e);
+            VoiceCommand::Research(q) => self.start_research(q, by_voice),
+            VoiceCommand::Query(q) => {
+                if self.research.state.is_active() {
+                    return self.explain_query(q);
+                }
+                self.start_research(q, by_voice);
+            }
+            VoiceCommand::StopSpeaking => {
+                self.speaker.stop();
+                self.reopen_after_speech = false;
+            }
+            VoiceCommand::Stop => {
+                self.reopen_after_speech = false;
+                if self.speaker.is_speaking() {
+                    self.speaker.stop();
+                } else if self.research.state.is_active() {
+                    self.send(&Command::Stop);
                 }
             }
-            VoiceCommand::StopSpeaking | VoiceCommand::Stop => self.speaker.stop(),
-            VoiceCommand::Explain(prompt) => {
-                self.busy = Some(Busy::Thinking);
-                self.recompute_visual();
-                let r = &self.research;
-                let ctx = ExplainContext {
-                    request_id: r.request_id.clone(),
-                    active_source_title: r.active_source().map(|s| s.title.clone()),
-                    active_source_url: r.active_source().map(|s| s.url.clone()),
-                    latest_highlight: r.highlights.last().map(|h| h.passage.clone()),
-                };
-                let (base, token, prompt) = (http_base(), self.token(), prompt.clone());
-                return Task::perform(
-                    blocking(move || voice::explain(&base, token.as_deref(), &prompt, &ctx)),
-                    Message::Explained,
-                );
+            VoiceCommand::Cancel => self.cancel_voice(),
+            VoiceCommand::Mute => {
+                self.speaker.stop();
+                self.muted = true;
+                self.reopen_after_speech = false;
+                self.dice_line = Some("Okay, I'll stay quiet. Say \"you can talk again\" to unmute.".into());
             }
-            VoiceCommand::Empty => self.voice_error = Some("Didn't catch that.".into()),
+            VoiceCommand::Unmute => {
+                self.muted = false;
+                self.reply(by_voice, "Okay, I'll talk again.", false);
+            }
+            VoiceCommand::Help => self.reply(by_voice, help_speech(), true),
+            VoiceCommand::Status => {
+                let line = status_speech(r.state, r.processed(), r.sources.len(), r.highlights.len());
+                self.reply(by_voice, &line, false);
+            }
+            VoiceCommand::ReadHighlights => {
+                let line = highlights_speech(&r.highlights);
+                self.reply(by_voice, &line, false);
+            }
+            VoiceCommand::Repeat => {
+                let line = self.last_spoken.clone().unwrap_or_else(|| "I haven't said anything yet.".into());
+                self.reply(by_voice, &line, false);
+            }
+            // The backend has no previous-source or open-source command.
+            VoiceCommand::PreviousSource => self.reply(by_voice, "Going back isn't supported yet.", false),
+            VoiceCommand::OpenSource => self.reply(by_voice, "Opening a page by voice isn't supported yet.", false),
+            VoiceCommand::StillSearching => {
+                self.reply(by_voice, "Still looking for sources. Say status to check progress.", false);
+            }
+            VoiceCommand::Explain(prompt) => return self.explain_query(prompt),
+            VoiceCommand::Empty => {
+                self.reply(by_voice, UNCLEAR_SPEECH, true);
+            }
             other => {
                 if let Some(c) = command_for(other) {
                     if self.research.request_id.is_none() || !self.connected() {
                         self.voice_error = Some("No active research for that command.".into());
+                        self.reply(by_voice, "There's no active research. Say research followed by a topic.", false);
                     } else {
+                        let last = self.is_last_source();
                         self.send(&c);
+                        match other {
+                            VoiceCommand::SaveHighlight => self.reply(by_voice, "Saved.", false),
+                            VoiceCommand::Note(_) => self.reply(by_voice, "Noted.", false),
+                            VoiceCommand::SkipSource if last => {
+                                self.reply(by_voice, "Skipped. That was the last one.", false);
+                            }
+                            VoiceCommand::SkipSource => self.pending_ack = Some("Skipped.".into()),
+                            VoiceCommand::NextSource if last => self.reply(by_voice, "That was the last one.", false),
+                            _ => {}
+                        }
                     }
                 }
             }
+        }
+        Task::none()
+    }
+
+    fn on_transcript(&mut self, text: String) -> Task<Message> {
+        self.busy = None;
+        self.recompute_visual();
+        let was_auto = std::mem::take(&mut self.auto_turn);
+        self.dice_line = None;
+        if text.trim().is_empty() {
+            return self.unclear(was_auto);
+        }
+        self.transcript = Some(text.clone());
+        // Talking to DICE mid-session means the user wants spoken guidance.
+        if self.research.state.is_active() {
+            self.voice_started = true;
+        }
+        let cmd = voice::parse_conversational_command(&text, self.research.state);
+        if cmd == VoiceCommand::Empty {
+            return self.unclear(was_auto);
+        }
+        self.run_voice_command(cmd, true)
+    }
+
+    /// Unclear input gets one spoken retry prompt; a silent auto-reopened turn stays quiet.
+    fn unclear(&mut self, was_auto: bool) -> Task<Message> {
+        if !was_auto {
+            self.say(UNCLEAR_SPEECH, true);
         }
         Task::none()
     }
@@ -821,15 +1111,47 @@ impl App {
         )
     }
 
+    /// The backend still holds an earlier job for this user: drop the fake Discovering
+    /// state, ask for a replay (which gets adopted) and tell the user how to proceed.
+    fn on_job_already_active(&mut self) {
+        if let Some(prev) = self.pre_submit.take() {
+            self.research = prev;
+        } else {
+            self.research = Research::default();
+        }
+        if let Some(tx) = &self.ws_tx {
+            let _ = tx.unbounded_send(protocol::encode_command(&Command::RequestState, "", None));
+        }
+        self.voice_started = false;
+        self.busy_notice = true;
+        self.say(JOB_ACTIVE_LINE, false);
+        self.recompute_visual();
+    }
+
     fn send(&self, cmd: &Command) {
         let (Some(tx), Some(id)) = (&self.ws_tx, &self.research.request_id) else { return };
         let active = self.research.active_source_id.as_deref();
         let _ = tx.unbounded_send(protocol::encode_command(cmd, id, active));
     }
 
-    fn shutdown(&self) {
-        self.backend.shutdown();
-        self.sidecar_sup.shutdown();
+    /// Stops backend and sidecar in parallel on a worker thread (each gets SIGTERM at once,
+    /// so the wait is one shared grace period, not two), then exits. The UI never blocks.
+    fn begin_shutdown(&mut self) -> Task<Message> {
+        if self.quitting {
+            return Task::none();
+        }
+        self.quitting = true;
+        self.speaker.stop();
+        let (backend, sidecar) = (self.backend.clone(), self.sidecar_sup.clone());
+        Task::perform(
+            blocking(move || {
+                let b = std::thread::spawn(move || backend.shutdown());
+                sidecar.shutdown();
+                let _ = b.join();
+                Ok(())
+            }),
+            |_| Message::ExitNow,
+        )
     }
 
     fn open_panel(&mut self) -> Task<Message> {
@@ -969,10 +1291,12 @@ impl App {
                 self.busy = None;
                 match r {
                     Ok(reply) => {
+                        self.voice_error = None;
                         if reply.available && !reply.text.trim().is_empty() {
                             self.speak(&reply.text);
+                        } else if !reply.text.trim().is_empty() {
+                            self.dice_line = Some(reply.text);
                         }
-                        self.voice_reply = Some(reply.text);
                     }
                     Err(e) => self.voice_error = Some(e),
                 }
@@ -1019,8 +1343,11 @@ impl App {
                 auth::clear();
                 self.token = auth::bearer();
                 self.email = None;
+                self.auth_error = None;
                 self.history.clear();
                 self.history_loaded = false;
+                self.requested_session_id = None;
+                self.session_loading = false;
                 self.viewing = None;
                 self.view = PanelView::Live;
             }
@@ -1045,13 +1372,17 @@ impl App {
             Message::OpenSession(id) => {
                 self.session_loading = true;
                 self.history_error = None;
-                let (base, token) = (http_base(), self.token());
+                self.requested_session_id = Some(id.clone());
+                let (base, token, req_id) = (http_base(), self.token(), id.clone());
                 return Task::perform(
-                    blocking(move || sessions::get_session(&base, token.as_deref(), &id).map(|d| d.to_research())),
-                    Message::SessionLoaded,
+                    blocking(move || sessions::get_session(&base, token.as_deref(), &req_id).map(|d| d.to_research())),
+                    move |r| Message::SessionLoaded(id.clone(), r),
                 );
             }
-            Message::SessionLoaded(r) => {
+            Message::SessionLoaded(id, r) => {
+                if self.requested_session_id.as_deref() != Some(id.as_str()) {
+                    return Task::none();
+                }
                 self.session_loading = false;
                 match r {
                     Ok(research) => self.viewing = Some(research),
@@ -1059,6 +1390,8 @@ impl App {
                 }
             }
             Message::CloseSession => {
+                self.requested_session_id = None;
+                self.session_loading = false;
                 if self.viewing.is_some() {
                     self.viewing = None; // back to the list
                 } else {
@@ -1094,6 +1427,11 @@ impl App {
             Message::Ask => {
                 if self.can_ask() {
                     let query = self.query.clone();
+                    if self.research.state.is_active() {
+                        self.query.clear();
+                        let cmd = voice::parse_conversational_command(&query, self.research.state);
+                        return self.run_voice_command(cmd, false);
+                    }
                     let _ = self.submit(&query, false);
                 }
             }
@@ -1110,9 +1448,14 @@ impl App {
             Message::Stop => self.send(&Command::Stop),
             Message::Copy => return iced::clipboard::write(markdown(self.displayed())),
             Message::ClosePanel => return self.close_panel(),
-            Message::Quit => {
-                self.shutdown();
-                return iced::exit();
+            Message::Quit => return self.begin_shutdown(),
+            Message::ExitNow => return iced::exit(),
+            Message::OfflineTick => self.recompute_visual(),
+            Message::ToggleConversation => {
+                self.conversation_mode = !self.conversation_mode;
+                if !self.conversation_mode {
+                    self.reopen_after_speech = false;
+                }
             }
         }
         Task::none()
@@ -1161,8 +1504,7 @@ impl App {
             }
             window::Event::CloseRequested => {
                 if id == self.orb_id {
-                    self.shutdown();
-                    return iced::exit();
+                    return self.begin_shutdown();
                 }
                 if Some(id) == self.panel {
                     return self.close_panel();
@@ -1188,11 +1530,13 @@ impl App {
                 }
             }
             VoiceEvent::Error(e) => {
-                if self.listening {
+                let is_capture_error = e.contains("Microphone") || e.contains("capture") || e.contains("recorder");
+                if self.listening && is_capture_error {
                     self.recorder = None;
                     self.listening = false;
                 }
                 self.voice_error = Some(e);
+                self.reopen_after_speech = false;
             }
             VoiceEvent::SpeakingStarted => self.speaking = true,
             VoiceEvent::SpeakingFinished => {
@@ -1200,6 +1544,20 @@ impl App {
                 if !self.listening {
                     self.level = 0.0;
                     self.bands = [0.0; 3];
+                }
+                // Hands-free: the prompt that just ended expects an answer, so reopen the mic once.
+                let reopen = std::mem::take(&mut self.reopen_after_speech);
+                if reopen
+                    && self.conversation_mode
+                    && !self.muted
+                    && !self.quitting
+                    && !self.listening
+                    && self.busy.is_none()
+                    && !self.speaker.is_speaking()
+                {
+                    let task = self.start_listening(true);
+                    self.recompute_visual();
+                    return task;
                 }
             }
         }
@@ -1212,12 +1570,19 @@ impl App {
             WsEvent::Connected(tx) => {
                 self.ws_tx = Some(tx);
                 self.ws_state = WsState::Connected;
+                self.offline_since = None;
+                if self.research.request_id.is_some() {
+                    self.send(&Command::RequestState);
+                }
             }
             WsEvent::Disconnected(mut reason) => {
                 if let Some(t) = self.token.as_deref().filter(|t| !t.is_empty()) {
                     reason = reason.replace(t, "***");
                 }
                 self.ws_tx = None;
+                if !matches!(self.ws_state, WsState::Offline(_)) {
+                    self.offline_since = Some(Instant::now());
+                }
                 self.ws_state = WsState::Offline(reason);
             }
             WsEvent::Frame(raw) => match protocol::parse_event(&raw) {
@@ -1234,7 +1599,17 @@ impl App {
                     );
                 }
                 Some(other) => {
+                    let mine = |rid: &str| self.research.request_id.as_deref() == Some(rid);
+                    let queue_ready = matches!(&other, BackendEvent::QueueReady { request_id, .. } if mine(request_id));
+                    let active_changed = matches!(&other, BackendEvent::ActiveChanged { request_id, .. } if mine(request_id));
+                    if let BackendEvent::Error { request_id, code: Some(code), .. } = &other {
+                        if code == "JOB_ALREADY_ACTIVE" && mine(request_id.as_deref().unwrap_or_default()) {
+                            self.on_job_already_active();
+                            return Task::none();
+                        }
+                    }
                     let (prev_state, prev_validation) = (self.research.state, self.research.validation);
+                    let adopting = self.research.would_adopt(&other);
                     if let BackendEvent::AgentStatus { request_id, label, status, detail } = &other {
                         if self.research.request_id.as_deref() == Some(request_id.as_str()) {
                             if let Some(id) = agent_id_of(&raw) {
@@ -1242,16 +1617,50 @@ impl App {
                             }
                         }
                     }
-                    self.research.apply(other);
+                    self.research.apply_or_adopt(other);
+                    if adopting {
+                        self.view = PanelView::Live;
+                        self.viewing = None;
+                        if !std::mem::take(&mut self.busy_notice) {
+                            self.dice_line = Some(format!("Resumed a previous search: {}", self.research.query));
+                        }
+                    }
+                    if prev_state != self.research.state
+                        && matches!(
+                            self.research.state,
+                            ResearchState::Completed | ResearchState::Failed | ResearchState::Cancelled
+                        )
+                    {
+                        self.history_loaded = false;
+                    }
                     if self.voice_started {
                         let r = &self.research;
+                        let mut line: Option<(String, bool)> = None;
                         if prev_state != ResearchState::Completed && r.state == ResearchState::Completed {
-                            let msg = completion_speech(r.highlights.len(), r.validation);
-                            self.speak(&msg);
+                            self.pending_ack = None;
+                            line = Some((completion_speech(r.highlights.len(), r.validation), false));
                         } else if r.state == ResearchState::Completed && prev_validation != r.validation {
-                            if let Some(msg) = validation_speech(r.validation) {
-                                self.speak(&msg);
+                            line = validation_speech(r.validation).map(|m| (m, false));
+                        } else if queue_ready {
+                            self.suppress_next_active = !r.sources.is_empty();
+                            line = Some((queue_ready_speech(&r.sources), true));
+                        } else if active_changed {
+                            if std::mem::take(&mut self.suppress_next_active) {
+                                // The queue-ready intro already named this source.
+                            } else if let Some(idx) = r
+                                .active_source_id
+                                .as_deref()
+                                .and_then(|id| r.sources.iter().position(|s| s.id == id))
+                            {
+                                let mut text = active_speech(idx + 1, r.sources.len(), &r.sources[idx].title);
+                                if let Some(ack) = self.pending_ack.take() {
+                                    text = format!("{ack} {text}");
+                                }
+                                line = Some((text, false));
                             }
+                        }
+                        if let Some((text, expects)) = line {
+                            self.say(&text, expects);
                         }
                     }
                 }
@@ -1284,6 +1693,9 @@ impl App {
         }
         if self.visual.animates() {
             subs.push(iced::time::every(Duration::from_millis(33)).map(Message::Tick));
+        }
+        if matches!(self.ws_state, WsState::Offline(_)) {
+            subs.push(iced::time::every(Duration::from_secs(1)).map(|_| Message::OfflineTick));
         }
         if self.save_pending {
             subs.push(iced::time::every(SAVE_INTERVAL).map(|_| Message::FlushSave));
@@ -1523,19 +1935,24 @@ impl App {
     fn live_view(&self, ctl: Color) -> Element<'_, Message> {
         let r = &self.research;
         let ask_msg = self.can_ask().then_some(Message::Ask);
-        let mut input = text_input("Ask DICE to research\u{2026}", &self.query)
+        let placeholder = if r.state.is_active() {
+            "Ask about this or say next, skip, note..."
+        } else {
+            "Ask DICE to research\u{2026}"
+        };
+        let mut input = text_input(placeholder, &self.query)
             .id(QUERY_ID)
             .on_input(Message::QueryChanged)
             .style(theme::input_style(ctl))
             .padding(8);
-        if self.connected() && !r.state.is_active() {
+        if self.connected() {
             input = input.on_submit(Message::Ask);
         }
         let (mic_label, mic_style): (&str, Box<dyn Fn(&Theme, button::Status) -> button::Style>) =
             if self.listening {
                 ("Stop", Box::new(theme::primary_button(theme::ACCENT_LISTENING)))
             } else if self.speaking {
-                ("Mute", Box::new(theme::primary_button(theme::ACCENT_SPEAKING)))
+                ("Reply", Box::new(theme::primary_button(theme::ACCENT_SPEAKING)))
             } else {
                 ("Mic", Box::new(theme::secondary_button))
             };
@@ -1543,9 +1960,15 @@ impl App {
             .on_press_maybe(self.busy.is_none().then_some(Message::ToggleListen))
             .style(mic_style)
             .padding([8, 12]);
+        let hands_free = iced::widget::checkbox(self.conversation_mode)
+            .label("Hands-free")
+            .on_toggle(|_| Message::ToggleConversation)
+            .size(14)
+            .text_size(11);
         let ask = row![
             input,
             mic,
+            hands_free,
             button("Ask").on_press_maybe(ask_msg).style(theme::primary_button(ctl)).padding([8, 14])
         ]
         .spacing(8);
@@ -1554,16 +1977,26 @@ impl App {
 
         // Voice status, transcript and errors.
         let chip = self.voice_chip();
-        if chip != VoiceChip::Ready {
-            let (g, l, c) = theme::voice_style(chip);
-            let label = if chip == VoiceChip::Transcribing { "Transcribing\u{2026}" } else { l };
-            col = col.push(theme::chip(g, label, c));
+        if chip != VoiceChip::Ready || self.muted {
+            let mut chips = row![].spacing(6);
+            if chip != VoiceChip::Ready {
+                let (g, l, c) = theme::voice_style(chip);
+                let label = if chip == VoiceChip::Transcribing { "Transcribing\u{2026}" } else { l };
+                chips = chips.push(theme::chip(g, label, c));
+            }
+            if self.muted {
+                chips = chips.push(theme::chip("\u{2715}", "Muted", MUTED));
+            }
+            col = col.push(chips);
+        }
+        if self.listening {
+            col = col.push(text(voice_hint(r.state)).size(11).color(SECONDARY));
         }
         if let Some(t) = &self.transcript {
-            col = col.push(text(format!("\u{201C}{t}\u{201D}")).size(12).color(SECONDARY));
+            col = col.push(text(format!("You said: \u{201C}{t}\u{201D}")).size(12).color(SECONDARY));
         }
-        if let Some(t) = &self.voice_reply {
-            col = col.push(text(t.clone()).size(12).color(INK));
+        if let Some(t) = &self.dice_line {
+            col = col.push(text(format!("DICE: {t}")).size(12).color(INK));
         }
         if let Some(e) = &self.voice_error {
             col = col.push(text(e.clone()).size(12).color(theme::ERROR));
@@ -1630,27 +2063,40 @@ impl App {
         }
 
         if let (true, Some(src)) = (interactive, r.active_source()) {
+            let can_review = self.connected() && r.state == ResearchState::Reviewing && r.active_source().is_some();
             let domain = src.domain.clone().unwrap_or_default();
+            let mut note_input = text_input("Note\u{2026}", &self.note)
+                .on_input(Message::NoteChanged)
+                .style(theme::input_style(ctl))
+                .size(13)
+                .padding(6);
+            if can_review {
+                note_input = note_input.on_submit(Message::AddNote);
+            }
             let card = column![
                 text(src.title.clone()).size(14).color(INK),
                 text(domain).size(11).color(SECONDARY),
                 row![
                     button(text("Save highlight").size(12))
-                        .on_press(Message::SaveHighlight)
+                        .on_press_maybe(can_review.then_some(Message::SaveHighlight))
                         .style(theme::primary_button(ctl))
                         .padding([4, 8]),
-                    button(text("Next").size(12)).on_press(Message::NextSource).style(theme::secondary_button).padding([4, 8]),
-                    button(text("Skip").size(12)).on_press(Message::SkipSource).style(theme::secondary_button).padding([4, 8]),
+                    button(text("Next").size(12))
+                        .on_press_maybe(can_review.then_some(Message::NextSource))
+                        .style(theme::secondary_button)
+                        .padding([4, 8]),
+                    button(text("Skip").size(12))
+                        .on_press_maybe(can_review.then_some(Message::SkipSource))
+                        .style(theme::secondary_button)
+                        .padding([4, 8]),
                 ]
                 .spacing(6),
                 row![
-                    text_input("Note\u{2026}", &self.note)
-                        .on_input(Message::NoteChanged)
-                        .on_submit(Message::AddNote)
-                        .style(theme::input_style(ctl))
-                        .size(13)
-                        .padding(6),
-                    button(text("Add note").size(12)).on_press(Message::AddNote).style(theme::secondary_button).padding([6, 8]),
+                    note_input,
+                    button(text("Add note").size(12))
+                        .on_press_maybe(can_review.then_some(Message::AddNote))
+                        .style(theme::secondary_button)
+                        .padding([6, 8]),
                 ]
                 .spacing(6),
             ]
@@ -1661,11 +2107,17 @@ impl App {
         if !r.sources.is_empty() {
             let list = column(r.sources.iter().map(|s| {
                 let (g, l, c) = theme::source_style(s.status);
-                row![text(g).size(12).color(c), text(s.title.clone()).size(12).color(INK), space::horizontal(), text(l).size(10).color(c)]
-                    .spacing(6)
-                    .into()
+                row![
+                    text(g).size(12).color(c),
+                    text(s.title.clone()).size(12).color(INK).width(Length::Fill),
+                    text(l).size(10).color(c),
+                ]
+                .spacing(6)
+                .align_y(iced::Alignment::Center)
+                .into()
             }))
-            .spacing(3);
+            .spacing(3)
+            .padding(iced::Padding { top: 0.0, right: 10.0, bottom: 0.0, left: 0.0 });
             body = body.push(text("Sources").size(11).color(SECONDARY));
             body = body.push(container(scrollable(list)).max_height(if interactive { 100 } else { 160 }));
         }
@@ -1719,6 +2171,11 @@ mod tests {
     use super::*;
 
     #[test]
+    fn job_active_line_offers_stop() {
+        assert!(JOB_ACTIVE_LINE.contains("Say stop"));
+    }
+
+    #[test]
     fn voice_commands_map_to_ws_commands() {
         assert_eq!(command_for(&VoiceCommand::Research("rust".into())), Some(Command::Submit { query: "rust".into() }));
         assert_eq!(command_for(&VoiceCommand::Query("why".into())), Some(Command::Submit { query: "why".into() }));
@@ -1730,6 +2187,74 @@ mod tests {
         for local in [VoiceCommand::Stop, VoiceCommand::StopSpeaking, VoiceCommand::Explain("x".into()), VoiceCommand::Empty] {
             assert_eq!(command_for(&local), None);
         }
+    }
+
+    #[test]
+    fn new_intents_are_local_only() {
+        for c in [
+            VoiceCommand::OpenSource,
+            VoiceCommand::PreviousSource,
+            VoiceCommand::Status,
+            VoiceCommand::ReadHighlights,
+            VoiceCommand::Repeat,
+            VoiceCommand::Help,
+            VoiceCommand::Cancel,
+            VoiceCommand::Mute,
+            VoiceCommand::Unmute,
+            VoiceCommand::StillSearching,
+        ] {
+            assert_eq!(command_for(&c), None, "{c:?}");
+        }
+    }
+
+    fn src(id: &str, title: &str) -> SourceItem {
+        SourceItem { id: id.into(), title: title.into(), ..Default::default() }
+    }
+
+    #[test]
+    fn guidance_speech_lines() {
+        let two = [src("a", "Solid state batteries."), src("b", "B")];
+        assert_eq!(
+            queue_ready_speech(&two),
+            "Found 2 sources. First up: Solid state batteries. Say next, skip, save, or ask me about it."
+        );
+        assert!(queue_ready_speech(&two[..1]).starts_with("Found 1 source. "));
+        assert_eq!(queue_ready_speech(&[]), "I couldn't find any sources.");
+        assert_eq!(active_speech(2, 5, "Title."), "2 of 5: Title.");
+        assert_eq!(
+            status_speech(ResearchState::Reviewing, 2, 5, 1),
+            "Reviewing. 2 of 5 processed, 1 highlight saved."
+        );
+        assert_eq!(status_speech(ResearchState::Discovering, 0, 0, 0), "Still searching for sources.");
+        assert!(status_speech(ResearchState::Idle, 0, 0, 0).starts_with("Nothing is running"));
+        assert!(help_speech().contains("next") && help_speech().contains("be quiet"));
+        assert_eq!(highlights_speech(&[]), "You haven't saved any highlights yet.");
+        let hl = HighlightItem { passage: "a fact".into(), ..Default::default() };
+        assert_eq!(highlights_speech(&[hl]), "You have 1 highlight. 1: a fact.");
+    }
+
+    #[test]
+    fn hint_follows_state() {
+        assert!(voice_hint(ResearchState::Idle).starts_with("Ask anything"));
+        assert_eq!(
+            voice_hint(ResearchState::Reviewing),
+            "next \u{00B7} skip \u{00B7} save \u{00B7} note \u{2026} \u{00B7} explain"
+        );
+    }
+
+    #[test]
+    fn orb_error_needs_long_offline_and_backend_not_running() {
+        let ready = ServiceStatus::Ready { managed: true };
+        let restarting = ServiceStatus::Restarting { attempt: 1 };
+        let long = Some(Duration::from_secs(6));
+        let short = Some(Duration::from_secs(2));
+        assert!(!orb_failed(false, &ready, short));
+        assert!(!orb_failed(false, &ready, long), "backend running: reconnect backoff is not an error");
+        assert!(!orb_failed(false, &restarting, short));
+        assert!(orb_failed(false, &restarting, long));
+        assert!(!orb_failed(false, &ServiceStatus::Starting, long));
+        assert!(orb_failed(false, &ServiceStatus::Unavailable("x".into()), None));
+        assert!(!orb_failed(true, &ServiceStatus::Unavailable("x".into()), long));
     }
 
     #[test]

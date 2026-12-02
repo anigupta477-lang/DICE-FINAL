@@ -103,6 +103,8 @@ class ResearchCoordinator:
         self._on_before_terminal_broadcast = on_before_terminal_broadcast
         self._job_sms: dict[str, JobWorkflowStateMachine] = {}
         self._agent_sms: dict[str, AgentStateMachine] = {}
+        if settings.dice_synthesis_enabled:
+            logger.warning("synthesis disabled in V1 pipeline; DICE_SYNTHESIS_ENABLED ignored")
 
     def set_before_terminal_broadcast(self, callback: Any) -> None:
         self._on_before_terminal_broadcast = callback
@@ -315,10 +317,12 @@ class ResearchCoordinator:
             logbook=self.logbook,
         )
         self._job_sms[job.request_id] = job_sm
+        # V1 pipeline does not wire SynthesisAgent (make_research_completed sets synthesisDisabled=True),
+        # so AgentStateMachine must treat synthesis as disabled regardless of dice_synthesis_enabled.
         agent_sm = AgentStateMachine(
             request_id=job.request_id,
             logbook=self.logbook,
-            synthesis_enabled=self.settings.dice_synthesis_enabled,
+            synthesis_enabled=False,
             enforce_prerequisites=True,
         )
         self._agent_sms[job.request_id] = agent_sm
@@ -493,19 +497,9 @@ class ResearchCoordinator:
                     command="save_highlight",
                 )
 
-            if job.browser_session is None:
-                if (
-                    self._remote_browser_factory is not None
-                    and self.settings.dice_browser_mode == "remote"
-                ):
-                    job.browser_session = await self._remote_browser_factory(job)
-                else:
-                    return make_error(
-                        code="BROWSER_UNAVAILABLE",
-                        message="Browser session is not active.",
-                        request_id=job.request_id,
-                        command="save_highlight",
-                    )
+            err = await self._ensure_browser_session(job, command="save_highlight")
+            if err is not None:
+                return err
 
             try:
                 captured = await job.browser_session.capture_selection()
@@ -626,6 +620,36 @@ class ResearchCoordinator:
                 await self._handle_cancelled(job, reason="Stopped by user")
             return None
 
+    async def _ensure_browser_session(
+        self, job: JobRecord, *, command: str
+    ) -> dict[str, Any] | None:
+        """Ensure job.browser_session is active, lazily recreating it on recovery."""
+        if job.browser_session is not None:
+            return None
+        if (
+            self._remote_browser_factory is not None
+            and self.settings.dice_browser_mode == "remote"
+        ):
+            job.browser_session = await self._remote_browser_factory(job)
+            return None
+        if self.settings.dice_browser_mode == "local":
+            try:
+                job.browser_session = await self.research_engine.open_browser_session()
+            except ResearchEngineError as exc:
+                return make_error(
+                    code="BROWSER_UNAVAILABLE",
+                    message=_sanitize_error_message(str(exc)) or "Browser session is not active.",
+                    request_id=job.request_id,
+                    command=command,
+                )
+            return None
+        return make_error(
+            code="BROWSER_UNAVAILABLE",
+            message="Browser session is not active.",
+            request_id=job.request_id,
+            command=command,
+        )
+
     async def _require_active_review_session(
         self, job: JobRecord, *, command: str, invalid_state_message: str
     ) -> dict[str, Any] | None:
@@ -636,20 +660,80 @@ class ResearchCoordinator:
                 request_id=job.request_id,
                 command=command,
             )
-        if job.browser_session is None:
-            if (
-                self._remote_browser_factory is not None
-                and self.settings.dice_browser_mode == "remote"
-            ):
-                job.browser_session = await self._remote_browser_factory(job)
-            else:
+        return await self._ensure_browser_session(job, command=command)
+
+    async def _advance_source_command(
+        self,
+        job: JobRecord,
+        *,
+        command: str,
+        source_id: str | None,
+        invalid_state_message: str,
+        mark_status: str,
+    ) -> dict[str, Any] | None:
+        """Shared handler for next_source and skip_source, including recovered awaiting_review jobs."""
+        async with job.command_lock:
+            is_recovered_awaiting_review = (
+                job.state == "awaiting_review"
+                and job.active_source_id is None
+                and (job.task is None or job.task.done())
+            )
+            if is_recovered_awaiting_review:
+                if source_id is not None:
+                    return make_error(
+                        code="SOURCE_MISMATCH",
+                        message=f"sourceId '{source_id}' does not match active source 'None'.",
+                        request_id=job.request_id,
+                        command=command,
+                    )
+                err = await self._ensure_browser_session(job, command=command)
+                if err is not None:
+                    return err
+                await self._advance_or_complete(job)
+                if job.cancel_event.is_set() and job.state not in ("completed", "failed", "cancelled"):
+                    await self._handle_cancelled(job, reason="Stopped by user")
+                return None
+
+            err = await self._require_active_review_session(
+                job,
+                command=command,
+                invalid_state_message=invalid_state_message,
+            )
+            if err is not None:
+                return err
+
+            found = self._find_source(job, job.active_source_id)
+            if found is None:
                 return make_error(
-                    code="BROWSER_UNAVAILABLE",
-                    message="Browser session is not active.",
+                    code="INVALID_SOURCE",
+                    message="Active source not found in session.",
                     request_id=job.request_id,
                     command=command,
                 )
-        return None
+            _, active_src = found
+            if source_id is not None and source_id != active_src.id:
+                return make_error(
+                    code="SOURCE_MISMATCH",
+                    message=f"sourceId '{source_id}' does not match active source '{active_src.id}'.",
+                    request_id=job.request_id,
+                    command=command,
+                )
+
+            if active_src.status == "reviewing":
+                active_src.status = mark_status  # type: ignore[assignment]
+                job.updated_at = utc_now_iso()
+                self._persist(job)
+                event = (
+                    make_source_reviewed(job.request_id, active_src.id)
+                    if mark_status == "reviewed"
+                    else make_source_skipped(job.request_id, active_src.id)
+                )
+                await self.broadcast(event)
+
+            await self._advance_or_complete(job)
+            if job.cancel_event.is_set() and job.state not in ("completed", "failed", "cancelled"):
+                await self._handle_cancelled(job, reason="Stopped by user")
+            return None
 
     async def handle_next_source(
         self,
@@ -658,42 +742,13 @@ class ResearchCoordinator:
         source_id: str | None = None,
     ) -> dict[str, Any] | None:
         """Mark active source reviewed (unless failed/skipped) and advance or complete."""
-        async with job.command_lock:
-            err = await self._require_active_review_session(
-                job,
-                command="next_source",
-                invalid_state_message="Cannot advance source outside an active review session.",
-            )
-            if err is not None:
-                return err
-
-            found = self._find_source(job, job.active_source_id)
-            if found is None:
-                return make_error(
-                    code="INVALID_SOURCE",
-                    message="Active source not found in session.",
-                    request_id=job.request_id,
-                    command="next_source",
-                )
-            _, active_src = found
-            if source_id is not None and source_id != active_src.id:
-                return make_error(
-                    code="SOURCE_MISMATCH",
-                    message=f"sourceId '{source_id}' does not match active source '{active_src.id}'.",
-                    request_id=job.request_id,
-                    command="next_source",
-                )
-
-            if active_src.status == "reviewing":
-                active_src.status = "reviewed"
-                job.updated_at = utc_now_iso()
-                self._persist(job)
-                await self.broadcast(make_source_reviewed(job.request_id, active_src.id))
-
-            await self._advance_or_complete(job)
-            if job.cancel_event.is_set() and job.state not in ("completed", "failed", "cancelled"):
-                await self._handle_cancelled(job, reason="Stopped by user")
-            return None
+        return await self._advance_source_command(
+            job,
+            command="next_source",
+            source_id=source_id,
+            invalid_state_message="Cannot advance source outside an active review session.",
+            mark_status="reviewed",
+        )
 
     async def handle_skip_source(
         self,
@@ -702,42 +757,13 @@ class ResearchCoordinator:
         source_id: str | None = None,
     ) -> dict[str, Any] | None:
         """Mark active source skipped (never overwriting failed) and advance or complete."""
-        async with job.command_lock:
-            err = await self._require_active_review_session(
-                job,
-                command="skip_source",
-                invalid_state_message="Cannot skip source outside an active review session.",
-            )
-            if err is not None:
-                return err
-
-            found = self._find_source(job, job.active_source_id)
-            if found is None:
-                return make_error(
-                    code="INVALID_SOURCE",
-                    message="Active source not found in session.",
-                    request_id=job.request_id,
-                    command="skip_source",
-                )
-            _, active_src = found
-            if source_id is not None and source_id != active_src.id:
-                return make_error(
-                    code="SOURCE_MISMATCH",
-                    message=f"sourceId '{source_id}' does not match active source '{active_src.id}'.",
-                    request_id=job.request_id,
-                    command="skip_source",
-                )
-
-            if active_src.status == "reviewing":
-                active_src.status = "skipped"
-                job.updated_at = utc_now_iso()
-                self._persist(job)
-                await self.broadcast(make_source_skipped(job.request_id, active_src.id))
-
-            await self._advance_or_complete(job)
-            if job.cancel_event.is_set() and job.state not in ("completed", "failed", "cancelled"):
-                await self._handle_cancelled(job, reason="Stopped by user")
-            return None
+        return await self._advance_source_command(
+            job,
+            command="skip_source",
+            source_id=source_id,
+            invalid_state_message="Cannot skip source outside an active review session.",
+            mark_status="skipped",
+        )
 
     async def _advance_or_complete(self, job: JobRecord) -> None:
         next_idx = next(
@@ -845,22 +871,23 @@ class ResearchCoordinator:
         job_sm: JobWorkflowStateMachine | None = None,
         reason: str = "Stopped by user",
     ) -> None:
-        if job.state in ("completed", "failed", "cancelled"):
+        try:
+            if job.state in ("completed", "failed", "cancelled"):
+                return
+            if not self._transition_job(job, job_sm, "cancelled", reason=reason):
+                return
+            job.active_source_id = None
+            await self._close_browser(job)
+            self._persist(job)
+            cancelled_ev = make_research_cancelled(job.request_id, reason=reason)
+            job.final_event = cancelled_ev
+            job.updated_at = cancelled_ev["payload"]["timestamp"]
+            if self._on_before_terminal_broadcast is not None:
+                await self._on_before_terminal_broadcast(job)
+            await self.broadcast(cancelled_ev)
+        finally:
+            # Always unpark run(), even if a cancel lands mid-broadcast.
             job.done_event.set()
-            return
-        if not self._transition_job(job, job_sm, "cancelled", reason=reason):
-            job.done_event.set()
-            return
-        job.active_source_id = None
-        await self._close_browser(job)
-        self._persist(job)
-        cancelled_ev = make_research_cancelled(job.request_id, reason=reason)
-        job.final_event = cancelled_ev
-        job.updated_at = cancelled_ev["payload"]["timestamp"]
-        if self._on_before_terminal_broadcast is not None:
-            await self._on_before_terminal_broadcast(job)
-        await self.broadcast(cancelled_ev)
-        job.done_event.set()
 
     async def _handle_failure(
         self,
