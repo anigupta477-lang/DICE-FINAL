@@ -11,6 +11,7 @@ from fastapi import APIRouter, WebSocket, WebSocketDisconnect
 from pydantic import ValidationError
 from starlette.websockets import WebSocketDisconnected
 
+from app.api.origins import get_allowed_origins
 from app.auth.jwt import AuthError, authenticate_websocket
 from app.observability import resolve_device_id
 from app.models.events import (
@@ -187,6 +188,13 @@ async def _execute_command(
                     request_id=command.payload.requestId,
                     command="stop_research",
                 )
+        elif isinstance(command, RequestStateCommand):
+            await job_manager.handle_request_state(
+                websocket,
+                request_id=command.payload.requestId,
+                last_seq=command.payload.lastSeq,
+                user_id=user_id,
+            )
         if err is not None:
             await job_manager.send_to_socket(websocket, err)
         return err
@@ -210,6 +218,13 @@ async def _execute_command(
 
 @router.websocket("/ws/research")
 async def research_websocket(websocket: WebSocket) -> None:
+    origin = websocket.headers.get("origin")
+    allowed = get_allowed_origins(getattr(websocket.app.state, "settings", None))
+    if origin is not None and origin not in allowed:
+        logger.warning("WebSocket origin rejected", extra={"origin": origin})
+        await websocket.close(code=4403, reason="ORIGIN_NOT_ALLOWED")
+        return
+
     try:
         user = authenticate_websocket(websocket)
     except AuthError as exc:
@@ -271,6 +286,7 @@ async def research_websocket(websocket: WebSocket) -> None:
                     NextSourceCommand,
                     SkipSourceCommand,
                     StopResearchCommand,
+                    RequestStateCommand,
                 ),
             ):
                 # These may await a browser round-trip or job reclaim; run off the receive
@@ -291,13 +307,6 @@ async def research_websocket(websocket: WebSocket) -> None:
                 )
                 pending.add(task)
                 task.add_done_callback(pending.discard)
-            elif isinstance(command, RequestStateCommand):
-                await job_manager.handle_request_state(
-                    websocket,
-                    request_id=command.payload.requestId,
-                    last_seq=command.payload.lastSeq,
-                    user_id=user.user_id,
-                )
             elif isinstance(command, BrowserResultCommand):
                 job_manager.resolve_browser_result(
                     command.payload,

@@ -81,3 +81,13 @@ def test_health_returns_503_when_model_missing_or_unset(test_settings: Settings)
         resp = client.get("/health")
         assert resp.status_code == 503
         assert resp.json()["status"] == "degraded"
+        body = resp.json()
+        assert "baseUrl" not in body.get("ollama", {})
+        if "error" in body.get("ollama", {}):
+            assert body["ollama"]["error"] == "LLM health check failed."
+
+        ready = client.get("/health/ready")
+        assert ready.status_code == 503
+        ready_body = ready.json()
+        if "error" in ready_body.get("llm", {}):
+            assert ready_body["llm"]["error"] == "LLM health check failed."

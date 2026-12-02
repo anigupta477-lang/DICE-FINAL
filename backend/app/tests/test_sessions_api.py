@@ -153,3 +153,22 @@ def test_sessions_endpoints_do_not_modify_files(tmp_path: Path) -> None:
     client.get("/api/sessions")
     client.get("/api/sessions/req-1")
     assert {p.name: p.read_bytes() for p in sessions.iterdir()} == before
+
+
+def test_sessions_endpoints_reject_disallowed_origin_and_do_not_leak_secrets(tmp_path):
+    cfg = Settings(
+        dice_auth_required=False,
+        dice_sessions_dir=str(tmp_path / "sessions"),
+        dice_logbook_path=str(tmp_path / "logbook.jsonl"),
+    )
+    app = create_app(settings=cfg)
+    headers = {"Origin": "https://evil.example"}
+    with TestClient(app) as client:
+        list_resp = client.get("/api/sessions", headers=headers)
+        detail_resp = client.get("/api/sessions/req-1", headers=headers)
+    for resp in (list_resp, detail_resp):
+        assert resp.status_code == 403
+        assert resp.json()["code"] == "ORIGIN_NOT_ALLOWED"
+        assert "xi-api-key" not in resp.text
+        assert "Authorization" not in resp.text
+        assert "ValidationError" not in resp.text

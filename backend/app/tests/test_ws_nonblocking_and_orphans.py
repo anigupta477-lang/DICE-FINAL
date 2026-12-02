@@ -8,6 +8,7 @@ import time
 from pathlib import Path
 from typing import Any
 
+import pytest
 from fastapi.testclient import TestClient
 
 from app.adapters.research_engine import RealResearchEngineAdapter
@@ -298,3 +299,42 @@ def test_owner_gone_within_grace_still_rejected(tmp_path: Path) -> None:
             _submit(ws2, "req-b")
             err = _recv_until(ws2, "error")[-1]
             assert err["payload"]["code"] == "JOB_ALREADY_ACTIVE"
+
+
+def test_ws_rejects_disallowed_origin_with_4403(tmp_path: Path) -> None:
+    from starlette.websockets import WebSocketDisconnect
+
+    app = create_app(settings=_cfg(tmp_path), research_engine=_RemoteEngine())  # type: ignore[arg-type]
+    with TestClient(app) as client:
+        with pytest.raises(WebSocketDisconnect) as exc_info:
+            with client.websocket_connect("/ws/research", headers={"Origin": "https://evil.example"}):
+                pass
+        assert exc_info.value.code == 4403
+
+
+def test_ws_request_state_nonblocking_and_query_token_deprecation(
+    tmp_path: Path, caplog: Any, capsys: Any
+) -> None:
+    import logging
+    from starlette.requests import HTTPConnection
+
+    app = create_app(settings=_cfg(tmp_path), research_engine=_RemoteEngine())  # type: ignore[arg-type]
+    with TestClient(app) as client, client.websocket_connect("/ws/research") as ws:
+        ws.send_json({"type": "request_state", "payload": {"requestId": "req-missing"}})
+        ws.send_json({"type": "ping", "payload": {}})
+        seen = _recv_until(ws, "pong")
+        assert any(m["type"] == "pong" for m in seen)
+
+    from app.auth.jwt import extract_ws_token
+
+    scope = {
+        "type": "websocket",
+        "headers": [],
+        "query_string": b"token=secret-jwt-value",
+    }
+    with caplog.at_level(logging.WARNING):
+        tok = extract_ws_token(HTTPConnection(scope))  # type: ignore[arg-type]
+    captured_out = capsys.readouterr().out
+    assert tok == "secret-jwt-value"
+    assert "Deprecated WebSocket" in caplog.text or "Deprecated WebSocket" in captured_out
+    assert "secret-jwt-value" not in caplog.text

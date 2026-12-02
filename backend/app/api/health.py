@@ -24,7 +24,7 @@ def _check_database(request: Request) -> tuple[bool, dict[str, object]]:
         "healthy": bool(db_ok),
     }
     if db_error:
-        db_payload["error"] = db_error
+        db_payload["error"] = "Database check failed."
     return bool(db_ok), db_payload
 
 
@@ -56,10 +56,9 @@ async def health_check(request: Request) -> JSONResponse:
 
     provider_payload = {
         "reachable": llm_status.reachable,
-        "baseUrl": llm_status.base_url,
         "model": llm_status.model,
         "modelAvailable": llm_status.model_available,
-        **({"error": llm_status.error} if llm_status.error else {}),
+        **({"error": "LLM health check failed."} if llm_status.error else {}),
     }
     payload = {
         "status": "healthy" if is_healthy else "degraded",
@@ -106,7 +105,7 @@ async def readiness_check(request: Request) -> JSONResponse:
             "reachable": llm_status.reachable,
             "model": llm_status.model,
             "modelAvailable": llm_status.model_available,
-            **({"error": llm_status.error} if llm_status.error else {}),
+            **({"error": "LLM health check failed."} if llm_status.error else {}),
         }
 
     is_ready = db_ok and llm_ok

@@ -131,6 +131,12 @@ class ElevenLabsClient:
                 code="VOICE_AUTH_ERROR",
                 status_code=502,
             )
+        if response.status_code == 429:
+            raise ElevenLabsError(
+                "ElevenLabs rate limit exceeded.",
+                code="VOICE_RATE_LIMITED",
+                status_code=429,
+            )
         if response.status_code >= 400:
             detail = self._extract_error_detail(response)
             raise ElevenLabsError(
@@ -220,6 +226,12 @@ class ElevenLabsClient:
                     code="VOICE_AUTH_ERROR",
                     status_code=502,
                 )
+            if response.status_code == 429:
+                raise ElevenLabsError(
+                    "ElevenLabs rate limit exceeded.",
+                    code="VOICE_RATE_LIMITED",
+                    status_code=429,
+                )
             raise ElevenLabsError(
                 detail or f"Text-to-speech failed with status {response.status_code}.",
                 code="TTS_FAILED",
@@ -228,9 +240,16 @@ class ElevenLabsClient:
 
         async def _iter_chunks() -> AsyncIterator[bytes]:
             try:
-                async for chunk in response.aiter_bytes():
-                    if chunk:
-                        yield chunk
+                try:
+                    async for chunk in response.aiter_bytes():
+                        if chunk:
+                            yield chunk
+                except httpx.HTTPError as exc:
+                    logger.warning(
+                        "ElevenLabs TTS stream interrupted",
+                        extra={"error_type": type(exc).__name__},
+                    )
+                    raise
             finally:
                 await response.aclose()
 

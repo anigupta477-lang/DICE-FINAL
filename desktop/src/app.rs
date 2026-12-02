@@ -284,6 +284,8 @@ pub struct App {
     voice_error: Option<String>,
     /// The running job was started by voice, so completion is spoken.
     voice_started: bool,
+    voice_gen: u64,
+    speaking_gen: u64,
 
     // auth
     auth_required: Option<bool>,
@@ -335,8 +337,8 @@ pub enum Message {
     ToggleListen,
     ToggleConversation,
     Voice(VoiceEvent),
-    Transcribed(Result<String, String>),
-    Explained(Result<ExplainReply, String>),
+    Transcribed(u64, Result<String, String>),
+    Explained(u64, Result<ExplainReply, String>),
     // auth
     AuthChecked(bool, Option<auth::Session>),
     EmailChanged(String),
@@ -803,6 +805,8 @@ fn boot() -> (App, Task<Message>) {
         speaker: Speaker::new(),
         listening: false,
         speaking: false,
+        voice_gen: 0,
+        speaking_gen: 0,
         busy: None,
         level: 0.0,
         bands: [0.0; 3],
@@ -950,6 +954,7 @@ impl App {
         self.research.begin(protocol::new_id(), query.clone());
         self.agents = default_agents();
         self.voice_started = by_voice;
+        self.voice_error = None;
         self.pending_ack = None;
         self.suppress_next_active = false;
         self.view = PanelView::Live;
@@ -1003,8 +1008,11 @@ impl App {
 
     /// Opens the mic. `auto` is the one-turn hands-free reopen (6 s no-speech timeout, panel untouched).
     fn start_listening(&mut self, auto: bool) -> Task<Message> {
+        self.voice_gen = self.voice_gen.wrapping_add(1);
+        self.busy = None;
         self.voice_error = None;
         self.auto_turn = false;
+        self.recompute_visual();
         let cfg = SilenceConfig { no_speech_ms: REOPEN_NO_SPEECH_MS, ..SilenceConfig::default() };
         match Recorder::start_with(cfg) {
             Ok(r) => {
@@ -1041,16 +1049,20 @@ impl App {
             self.recompute_visual();
             return Task::none();
         }
+        self.voice_gen = self.voice_gen.wrapping_add(1);
+        let gen = self.voice_gen;
         self.busy = Some(Busy::Transcribing);
         self.recompute_visual();
         let (base, token) = (http_base(), self.token());
         Task::perform(
             blocking(move || voice::transcribe(&base, token.as_deref(), voice::encode_wav(&samples, rate))),
-            Message::Transcribed,
+            move |r| Message::Transcribed(gen, r),
         )
     }
 
     fn explain_query(&mut self, prompt: &str) -> Task<Message> {
+        self.voice_gen = self.voice_gen.wrapping_add(1);
+        let gen = self.voice_gen;
         self.busy = Some(Busy::Thinking);
         self.recompute_visual();
         let r = &self.research;
@@ -1063,7 +1075,7 @@ impl App {
         let (base, token, prompt) = (http_base(), self.token(), prompt.to_string());
         Task::perform(
             blocking(move || voice::explain(&base, token.as_deref(), &prompt, &ctx)),
-            Message::Explained,
+            move |r| Message::Explained(gen, r),
         )
     }
 
@@ -1079,12 +1091,15 @@ impl App {
 
     /// Starts a new research job, atomically replacing any active one on the backend.
     fn start_research(&mut self, q: &str, by_voice: bool) {
+        self.voice_gen = self.voice_gen.wrapping_add(1);
+        self.busy = None;
         self.speaker.stop();
         self.speaking = false;
         self.reopen_after_speech = false;
         self.note.clear();
         self.voice_error = None;
         self.dice_line = None;
+        self.recompute_visual();
         let prev = self.research.clone();
         if self.research.state.is_active() {
             // Let `submit_with_prev()` replace the active job atomically via `replaceActive: true`
@@ -1101,9 +1116,12 @@ impl App {
     }
 
     fn stop_research(&mut self) {
+        self.voice_gen = self.voice_gen.wrapping_add(1);
+        self.busy = None;
         self.reopen_after_speech = false;
         self.speaker.stop();
         self.speaking = false;
+        self.recompute_visual();
         let Some(tx) = &self.ws_tx else {
             self.voice_error = Some("Backend offline.".into());
             return;
@@ -1120,6 +1138,9 @@ impl App {
 
     /// "Cancel": stop listening or speaking; research keeps running.
     fn cancel_voice(&mut self) {
+        self.voice_gen = self.voice_gen.wrapping_add(1);
+        self.busy = None;
+        self.voice_error = None;
         self.speaker.stop();
         self.speaking = false;
         self.reopen_after_speech = false;
@@ -1130,6 +1151,7 @@ impl App {
         self.listening = false;
         self.level = 0.0;
         self.bands = [0.0; 3];
+        self.recompute_visual();
     }
 
     fn run_voice_command(&mut self, cmd: VoiceCommand, by_voice: bool) -> Task<Message> {
@@ -1137,24 +1159,35 @@ impl App {
         match &cmd {
             VoiceCommand::Research(q) | VoiceCommand::Query(q) => self.start_research(q, by_voice),
             VoiceCommand::StopSpeaking => {
+                self.voice_gen = self.voice_gen.wrapping_add(1);
+                self.busy = None;
                 self.speaker.stop();
+                self.speaking = false;
                 self.reopen_after_speech = false;
+                self.recompute_visual();
             }
             VoiceCommand::Stop => {
                 if self.research.state.is_active() {
                     self.stop_research();
                 } else {
+                    self.voice_gen = self.voice_gen.wrapping_add(1);
+                    self.busy = None;
                     self.reopen_after_speech = false;
                     self.speaker.stop();
                     self.speaking = false;
+                    self.recompute_visual();
                 }
             }
             VoiceCommand::Cancel => self.cancel_voice(),
             VoiceCommand::Mute => {
+                self.voice_gen = self.voice_gen.wrapping_add(1);
+                self.busy = None;
                 self.speaker.stop();
+                self.speaking = false;
                 self.muted = true;
                 self.reopen_after_speech = false;
                 self.dice_line = Some("Okay, I'll stay quiet. Say \"you can talk again\" to unmute.".into());
+                self.recompute_visual();
             }
             VoiceCommand::Unmute => {
                 self.muted = false;
@@ -1340,6 +1373,7 @@ impl App {
 
     fn on_transcript(&mut self, text: String) -> Task<Message> {
         self.busy = None;
+        self.voice_error = None;
         self.recompute_visual();
         let was_auto = std::mem::take(&mut self.auto_turn);
         self.dice_line = None;
@@ -1566,15 +1600,23 @@ impl App {
             }
             Message::Hotkey | Message::ToggleListen => return self.toggle_listen(),
             Message::Voice(ev) => return self.on_voice(ev),
-            Message::Transcribed(r) => match r {
-                Ok(text) => return self.on_transcript(text),
-                Err(e) => {
-                    self.busy = None;
-                    self.voice_error = Some(e);
-                    self.recompute_visual();
+            Message::Transcribed(gen, r) => {
+                if gen != self.voice_gen {
+                    return Task::none();
                 }
-            },
-            Message::Explained(r) => {
+                match r {
+                    Ok(text) => return self.on_transcript(text),
+                    Err(e) => {
+                        self.busy = None;
+                        self.voice_error = Some(e);
+                        self.recompute_visual();
+                    }
+                }
+            }
+            Message::Explained(gen, r) => {
+                if gen != self.voice_gen {
+                    return Task::none();
+                }
                 self.busy = None;
                 match r {
                     Ok(reply) => {
@@ -1879,14 +1921,27 @@ impl App {
             VoiceEvent::Error(e) => {
                 let is_capture_error = e.contains("Microphone") || e.contains("capture") || e.contains("recorder");
                 if self.listening && is_capture_error {
-                    self.recorder = None;
+                    if let Some(rec) = self.recorder.take() {
+                        let _ = rec.stop();
+                    }
                     self.listening = false;
+                    self.auto_turn = false;
+                }
+                if !self.listening {
+                    self.level = 0.0;
+                    self.bands = [0.0; 3];
                 }
                 self.voice_error = Some(e);
                 self.reopen_after_speech = false;
             }
-            VoiceEvent::SpeakingStarted => self.speaking = true,
-            VoiceEvent::SpeakingFinished => {
+            VoiceEvent::SpeakingStarted(id) => {
+                self.speaking = true;
+                self.speaking_gen = id;
+            }
+            VoiceEvent::SpeakingFinished(id) => {
+                if id < self.speaking_gen || self.speaker.is_speaking() {
+                    return Task::none();
+                }
                 self.speaking = false;
                 if !self.listening {
                     self.level = 0.0;
@@ -1921,6 +1976,7 @@ impl App {
                 self.ws_tx = Some(tx);
                 self.ws_state = WsState::Connected;
                 self.offline_since = None;
+                self.voice_error = None;
                 if !self.history_loaded && self.sessions_ready() {
                     self.recompute_visual();
                     return self.load_history();
@@ -2774,6 +2830,8 @@ mod tests {
             dice_line: None,
             voice_error: None,
             voice_started: false,
+            voice_gen: 0,
+            speaking_gen: 0,
             conversation_mode: false,
             reopen_after_speech: false,
             auto_turn: false,
@@ -2845,5 +2903,47 @@ mod tests {
         assert_eq!(app.pre_submit.as_ref().map(|r| r.query.as_str()), Some("old topic"));
         assert_eq!(app.research.query, "new topic");
         assert_eq!(app.research.state, ResearchState::Discovering);
+    }
+
+    #[test]
+    fn voice_gen_drops_stale_transcribed_and_explained_replies() {
+        let mut app = test_app();
+        app.voice_gen = 2;
+        app.busy = Some(Busy::Thinking);
+
+        let _ = app.update(Message::Transcribed(1, Err("stale stt".into())));
+        assert_eq!(app.voice_error, None);
+        assert_eq!(app.busy, Some(Busy::Thinking));
+
+        let _ = app.update(Message::Explained(1, Err("stale explain".into())));
+        assert_eq!(app.voice_error, None);
+        assert_eq!(app.busy, Some(Busy::Thinking));
+    }
+
+    #[test]
+    fn speaking_finished_ignores_stale_generation() {
+        let mut app = test_app();
+        let _ = app.update(Message::Voice(VoiceEvent::SpeakingStarted(5)));
+        assert!(app.speaking);
+        assert_eq!(app.speaking_gen, 5);
+
+        let _ = app.update(Message::Voice(VoiceEvent::SpeakingFinished(4)));
+        assert!(app.speaking);
+
+        let _ = app.update(Message::Voice(VoiceEvent::SpeakingFinished(5)));
+        assert!(!app.speaking);
+    }
+
+    #[test]
+    fn voice_error_clears_on_cancel_and_ws_connected() {
+        let mut app = test_app();
+        app.voice_error = Some("stale error".into());
+        app.cancel_voice();
+        assert_eq!(app.voice_error, None);
+
+        app.voice_error = Some("stale error".into());
+        let (tx, _rx) = mpsc::unbounded();
+        let _ = app.update(Message::Ws(WsEvent::Connected(tx)));
+        assert_eq!(app.voice_error, None);
     }
 }

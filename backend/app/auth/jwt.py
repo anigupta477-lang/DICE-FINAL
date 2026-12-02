@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
+import logging
 from typing import Any
 
 import jwt
@@ -10,6 +11,8 @@ from fastapi import Request, WebSocket
 from jwt import PyJWKClient
 
 from app.config import get_settings
+
+logger = logging.getLogger(__name__)
 
 
 @dataclass(frozen=True, slots=True)
@@ -182,6 +185,9 @@ def extract_ws_token(websocket: WebSocket) -> str | None:
 
     query_token = websocket.query_params.get("token")
     if query_token and query_token.strip():
+        logger.warning(
+            "Deprecated WebSocket ?token= query parameter used; prefer Authorization header or Sec-WebSocket-Protocol."
+        )
         return query_token.strip()
     return None
 

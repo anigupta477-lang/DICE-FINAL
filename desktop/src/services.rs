@@ -116,14 +116,13 @@ pub fn resolve_sidecar_paths_from(start_dirs: &[PathBuf]) -> Option<(PathBuf, Pa
     })
 }
 
-pub fn backend_spec() -> Option<ServiceSpec> {
-    let (backend_dir, python) = resolve_backend_paths_from(&start_dirs())?;
-    let envs = if crate::browser::use_playwright_sidecar() {
+fn backend_spec_for(dir: PathBuf, python: PathBuf, playwright: bool) -> ServiceSpec {
+    let envs = if playwright {
         vec![]
     } else {
         vec![("DICE_BROWSER_MODE".to_string(), OsString::from("remote"))]
     };
-    Some(ServiceSpec {
+    ServiceSpec {
         name: "dice-backend",
         program: python,
         args: ["-m", "uvicorn", "app.main:app", "--host", "127.0.0.1", "--port"]
@@ -131,10 +130,15 @@ pub fn backend_spec() -> Option<ServiceSpec> {
             .map(String::from)
             .chain([BACKEND_PORT.to_string()])
             .collect(),
-        cwd: backend_dir,
+        cwd: dir,
         envs,
         health: Arc::new(|| probe_health(backend_addr(), "dice-backend")),
-    })
+    }
+}
+
+pub fn backend_spec() -> Option<ServiceSpec> {
+    let (backend_dir, python) = resolve_backend_paths_from(&start_dirs())?;
+    Some(backend_spec_for(backend_dir, python, crate::browser::use_playwright_sidecar()))
 }
 
 pub fn sidecar_spec(token: &str) -> Option<ServiceSpec> {
@@ -237,11 +241,11 @@ mod tests {
 
     #[test]
     fn backend_spec_sets_remote_browser_mode_by_default() {
-        if !crate::browser::use_playwright_sidecar() {
-            let spec = backend_spec().expect("backend_spec should resolve from workspace");
-            assert!(spec
-                .envs
-                .contains(&("DICE_BROWSER_MODE".to_string(), OsString::from("remote"))));
-        }
+        let default_spec = backend_spec_for(PathBuf::from("backend"), PathBuf::from("python"), false);
+        assert!(default_spec
+            .envs
+            .contains(&("DICE_BROWSER_MODE".to_string(), OsString::from("remote"))));
+        let pw_spec = backend_spec_for(PathBuf::from("backend"), PathBuf::from("python"), true);
+        assert!(pw_spec.envs.is_empty());
     }
 }

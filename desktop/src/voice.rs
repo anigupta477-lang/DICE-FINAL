@@ -72,9 +72,9 @@ pub enum VoiceEvent {
     /// Readable error text.
     Error(String),
     /// Playback began.
-    SpeakingStarted,
+    SpeakingStarted(u64),
     /// Playback ended (completed, stopped, or failed after an `Error`).
-    SpeakingFinished,
+    SpeakingFinished(u64),
 }
 
 struct Channel {
@@ -1504,6 +1504,9 @@ impl SilenceDetector {
             Some(t) => t,
             None => {
                 if level <= 0.0 {
+                    if now.saturating_sub(self.started_at) >= c.no_speech_ms {
+                        return Some(SilenceVerdict::NoSpeech);
+                    }
                     return None;
                 }
                 self.meter_started_at = Some(now);
@@ -1704,6 +1707,8 @@ fn capture_loop(
         if !warned && now_ms >= 2000 && peak_abs == 0.0 {
             warned = true;
             emit(VoiceEvent::Error(format!("Microphone is returning silence. {MIC_HINT}")));
+            stop.store(true, Ordering::Relaxed);
+            break;
         }
         if detector.sample(level, now_ms).is_some() {
             auto_stopped = true;
@@ -1718,7 +1723,7 @@ fn capture_loop(
     if auto_stopped {
         stop.store(true, Ordering::Relaxed);
         emit(VoiceEvent::AutoStopped);
-    } else if !stop.load(Ordering::Relaxed) {
+    } else if !warned && !stop.load(Ordering::Relaxed) {
         stop.store(true, Ordering::Relaxed);
         emit(VoiceEvent::Error("Microphone stream ended unexpectedly.".into()));
     }
@@ -1937,9 +1942,9 @@ impl Speaker {
 
     /// Interrupt playback (also cancels a pending download). Emits `SpeakingFinished` if it was speaking.
     pub fn stop(&self) {
-        self.state.generation.fetch_add(1, Ordering::SeqCst);
+        let id = self.state.generation.fetch_add(1, Ordering::SeqCst) + 1;
         if self.state.speaking.swap(false, Ordering::SeqCst) {
-            emit(VoiceEvent::SpeakingFinished);
+            emit(VoiceEvent::SpeakingFinished(id));
         }
     }
 
@@ -1957,13 +1962,13 @@ impl Speaker {
                 if let Err(e) = result {
                     emit(VoiceEvent::Error(e));
                 }
-                emit(VoiceEvent::SpeakingFinished);
+                emit(VoiceEvent::SpeakingFinished(id));
             }
         });
         if let Err(e) = spawned {
             self.state.speaking.store(false, Ordering::SeqCst);
             emit(VoiceEvent::Error(format!("Could not start speech thread: {e}")));
-            emit(VoiceEvent::SpeakingFinished);
+            emit(VoiceEvent::SpeakingFinished(id));
         }
     }
 }
@@ -1987,7 +1992,7 @@ fn play_speech(state: &SpeakerState, id: u64, base: &str, token: Option<&str>, t
         player.stop();
         return Ok(());
     }
-    emit(VoiceEvent::SpeakingStarted);
+    emit(VoiceEvent::SpeakingStarted(id));
 
     let mut smoother = LevelSmoother::new(4.0);
     while current() && !player.empty() {
@@ -2577,5 +2582,22 @@ mod tests {
             ),
             VoiceCommand::HighlightMatch("API pricing".into())
         );
+    }
+
+    #[test]
+    fn error_message_handles_429_and_503() {
+        let msg_429 = error_message(429, r#"{"message":"Rate limited"}"#);
+        assert!(msg_429.contains("Rate limited") || msg_429.contains("429"));
+        let msg_503 = error_message(503, r#"{"message":"Service unavailable"}"#);
+        assert!(msg_503.contains("Service unavailable") || msg_503.contains("503"));
+    }
+
+    #[test]
+    fn silence_detector_zero_meter_and_no_speech_edge_cases() {
+        let mut d = SilenceDetector::new(0, SilenceConfig::default());
+        let mut t = 0;
+        assert_eq!(feed(&mut d, &mut t, 0.0, 2000), None);
+        let (verdict, _) = feed(&mut d, &mut t, 0.0, 10_000).expect("no-speech verdict");
+        assert_eq!(verdict, SilenceVerdict::NoSpeech);
     }
 }

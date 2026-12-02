@@ -4,8 +4,9 @@ from __future__ import annotations
 
 from fastapi import APIRouter, Depends, Request
 from fastapi.responses import JSONResponse, StreamingResponse
-from pydantic import BaseModel
+from pydantic import BaseModel, Field
 
+from app.api.sessions import _origin_forbidden
 from app.auth.jwt import AuthenticatedUser, get_current_user
 from app.providers.elevenlabs import ElevenLabsError, truncate_for_speech
 from app.providers.gemini import GeminiClient
@@ -25,17 +26,20 @@ _CONTENT_TYPE_TO_FILENAME = {
 }
 
 
+_MAX_AUDIO_BYTES = 10 * 1024 * 1024
+
+
 class SpeakRequest(BaseModel):
-    text: str
+    text: str = Field(..., min_length=1, max_length=2000)
 
 
 class ExplainRequest(BaseModel):
-    prompt: str = "Explain this"
-    requestId: str | None = None
-    sessionId: str | None = None
-    activeSourceTitle: str | None = None
-    activeSourceUrl: str | None = None
-    latestHighlight: str | None = None
+    prompt: str = Field("Explain this", max_length=1000)
+    requestId: str | None = Field(None, max_length=2000)
+    sessionId: str | None = Field(None, max_length=2000)
+    activeSourceTitle: str | None = Field(None, max_length=2000)
+    activeSourceUrl: str | None = Field(None, max_length=2000)
+    latestHighlight: str | None = Field(None, max_length=2000)
 
 
 def _voice_error_response(exc: ElevenLabsError) -> JSONResponse:
@@ -50,6 +54,9 @@ async def voice_status(
     request: Request,
     _user: AuthenticatedUser = Depends(get_current_user),
 ) -> JSONResponse:
+    blocked = _origin_forbidden(request)
+    if blocked is not None:
+        return blocked
     settings = request.app.state.settings
     elevenlabs = request.app.state.elevenlabs_client
     stt_configured = elevenlabs.is_stt_configured()
@@ -71,10 +78,21 @@ async def transcribe_audio(
     request: Request,
     _user: AuthenticatedUser = Depends(get_current_user),
 ) -> JSONResponse:
+    blocked = _origin_forbidden(request)
+    if blocked is not None:
+        return blocked
     settings = request.app.state.settings
     elevenlabs = request.app.state.elevenlabs_client
 
     audio_bytes = await request.body()
+    if len(audio_bytes) > _MAX_AUDIO_BYTES:
+        return JSONResponse(
+            status_code=413,
+            content={
+                "code": "PAYLOAD_TOO_LARGE",
+                "message": "Audio payload exceeds 10 MiB limit.",
+            },
+        )
     raw_content_type = request.headers.get("content-type", "audio/webm")
     content_type = raw_content_type.split(";")[0].strip().lower() or "audio/webm"
     filename = (
@@ -106,6 +124,9 @@ async def speak_text(
     payload: SpeakRequest,
     _user: AuthenticatedUser = Depends(get_current_user),
 ):
+    blocked = _origin_forbidden(request)
+    if blocked is not None:
+        return blocked
     elevenlabs = request.app.state.elevenlabs_client
 
     try:
@@ -122,6 +143,9 @@ async def explain_with_ollama(
     payload: ExplainRequest,
     user: AuthenticatedUser = Depends(get_current_user),
 ) -> JSONResponse:
+    blocked = _origin_forbidden(request)
+    if blocked is not None:
+        return blocked
     settings = request.app.state.settings
     llm_client = getattr(request.app.state, "llm_client", None)
     ollama = request.app.state.voice_ollama_client
@@ -207,10 +231,17 @@ async def explain_with_ollama(
         "Do not use markdown formatting or bullet points."
     )
 
-    use_gemini = (
-        getattr(settings, "dice_llm_provider", "ollama") == "gemini"
-        and isinstance(llm_client, GeminiClient)
-    )
+    provider = getattr(settings, "dice_llm_provider", "ollama")
+    if provider == "gemini" and not isinstance(llm_client, GeminiClient):
+        return JSONResponse(
+            status_code=503,
+            content={
+                "code": "GEMINI_UNAVAILABLE",
+                "message": "Gemini client is not configured.",
+                "available": False,
+            },
+        )
+    use_gemini = provider == "gemini" and isinstance(llm_client, GeminiClient)
     active_client = llm_client if use_gemini else ollama
 
     try:
@@ -218,12 +249,12 @@ async def explain_with_ollama(
             system_prompt=system_prompt,
             user_prompt=user_prompt,
         )
-    except OllamaError as exc:
+    except OllamaError:
         return JSONResponse(
             status_code=503,
             content={
                 "code": "GEMINI_UNAVAILABLE" if use_gemini else "OLLAMA_UNAVAILABLE",
-                "message": str(exc),
+                "message": "Gemini request failed." if use_gemini else "Ollama request failed.",
                 "available": False,
             },
         )

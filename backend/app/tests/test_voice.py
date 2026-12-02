@@ -188,7 +188,7 @@ def test_speak_streams_audio_from_elevenlabs_flash_v2_5():
 def test_speak_upstream_error_returns_json_error():
     cfg = _make_voice_settings(api_key="el-secret-key", voice_id="voice-xyz")
     respx.post("https://api.elevenlabs.io/v1/text-to-speech/voice-xyz/stream").mock(
-        return_value=httpx.Response(429, json={"detail": "Rate limit exceeded"})
+        return_value=httpx.Response(500, json={"detail": "Internal upstream error"})
     )
 
     app = create_app(settings=cfg)
@@ -197,7 +197,7 @@ def test_speak_upstream_error_returns_json_error():
 
     assert resp.status_code == 502
     assert resp.json()["code"] == "TTS_FAILED"
-    assert "Rate limit exceeded" in resp.json()["message"]
+    assert "Internal upstream error" in resp.json()["message"]
 
 
 @respx.mock
@@ -338,3 +338,120 @@ def test_explain_includes_full_session_context(tmp_path: Path):
     assert "Fault Tolerant Thresholds" in user_msg
     assert "Surface codes achieve a threshold near 1 percent." in user_msg
     assert "Compare with LDPC codes later." in user_msg
+
+
+@respx.mock
+def test_stt_and_tts_429_map_to_voice_rate_limited():
+    cfg = _make_voice_settings(api_key="el-secret-key", voice_id="voice-xyz")
+    respx.post("https://api.elevenlabs.io/v1/speech-to-text").mock(
+        return_value=httpx.Response(429, json={"detail": "Rate limit"})
+    )
+    respx.post("https://api.elevenlabs.io/v1/text-to-speech/voice-xyz/stream").mock(
+        return_value=httpx.Response(429, json={"detail": "Rate limit"})
+    )
+
+    app = create_app(settings=cfg)
+    with TestClient(app) as client:
+        stt_resp = client.post(
+            "/api/voice/transcribe",
+            content=b"RIFF....WAVE",
+            headers={"Content-Type": "audio/wav"},
+        )
+        tts_resp = client.post("/api/voice/speak", json={"text": "Hello"})
+
+    assert stt_resp.status_code == 429
+    assert stt_resp.json()["code"] == "VOICE_RATE_LIMITED"
+    assert tts_resp.status_code == 429
+    assert tts_resp.json()["code"] == "VOICE_RATE_LIMITED"
+
+
+def test_voice_endpoints_reject_disallowed_origin():
+    cfg = _make_voice_settings(api_key="el-secret-key")
+    app = create_app(settings=cfg)
+    headers = {"Origin": "https://evil.example"}
+    with TestClient(app) as client:
+        assert client.get("/api/voice/status", headers=headers).status_code == 403
+        assert client.get("/api/voice/status", headers=headers).json()["code"] == "ORIGIN_NOT_ALLOWED"
+        assert client.post("/api/voice/transcribe", content=b"123", headers=headers).status_code == 403
+        assert client.post("/api/voice/speak", json={"text": "hi"}, headers=headers).status_code == 403
+        assert client.post("/api/voice/explain", json={"prompt": "hi"}, headers=headers).status_code == 403
+
+
+def test_transcribe_payload_too_large_returns_413():
+    cfg = _make_voice_settings(api_key="el-secret-key")
+    app = create_app(settings=cfg)
+    oversized = b"x" * (10 * 1024 * 1024 + 1)
+    with TestClient(app) as client:
+        resp = client.post(
+            "/api/voice/transcribe",
+            content=oversized,
+            headers={"Content-Type": "audio/wav"},
+        )
+    assert resp.status_code == 413
+    assert resp.json()["code"] == "PAYLOAD_TOO_LARGE"
+
+
+def test_voice_request_field_length_bounds():
+    cfg = _make_voice_settings(api_key="el-secret-key")
+    app = create_app(settings=cfg)
+    with TestClient(app) as client:
+        assert client.post("/api/voice/speak", json={"text": ""}).status_code == 422
+        assert client.post("/api/voice/speak", json={"text": "a" * 2001}).status_code == 422
+        assert client.post("/api/voice/explain", json={"prompt": "a" * 1001}).status_code == 422
+        assert client.post("/api/voice/explain", json={"latestHighlight": "a" * 2001}).status_code == 422
+
+
+@pytest.mark.asyncio
+async def test_tts_iter_chunks_propagates_http_error():
+    from app.providers.elevenlabs import ElevenLabsClient
+
+    class _BrokenStream(httpx.AsyncByteStream):
+        async def __aiter__(self):
+            yield b"chunk1"
+            raise httpx.ReadError("stream interrupted")
+
+    transport = httpx.MockTransport(
+        lambda request: httpx.Response(200, stream=_BrokenStream())
+    )
+    cfg = _make_voice_settings(api_key="el-secret-key", voice_id="voice-xyz")
+    client = ElevenLabsClient(cfg, http_client=httpx.AsyncClient(transport=transport))
+    chunks = await client.open_tts_stream("Hello")
+    collected = []
+    with pytest.raises(httpx.ReadError):
+        async for c in chunks:
+            collected.append(c)
+    assert collected == [b"chunk1"]
+
+
+@pytest.mark.asyncio
+async def test_explain_with_gemini_client_and_unavailable_sanitized():
+    from app.providers.gemini import GeminiClient
+    from app.providers.ollama import OllamaError
+
+    class _FakeGemini(GeminiClient):
+        def __init__(self, should_fail: bool = False) -> None:
+            self._should_fail = should_fail
+            self._owns_client = False
+
+        async def close(self) -> None:
+            return None
+
+        async def chat_text(self, *, system_prompt: str, user_prompt: str) -> str:
+            if self._should_fail:
+                raise OllamaError("secret-internal-gemini-error-details")
+            return "Gemini grounded answer."
+
+    cfg = _make_voice_settings().model_copy(update={"dice_llm_provider": "gemini"})
+
+    app_ok = create_app(settings=cfg, ollama_client=_FakeGemini(should_fail=False))
+    with TestClient(app_ok) as client:
+        resp_ok = client.post("/api/voice/explain", json={"prompt": "Explain"})
+    assert resp_ok.status_code == 200
+    assert resp_ok.json()["text"] == "Gemini grounded answer."
+
+    app_err = create_app(settings=cfg, ollama_client=_FakeGemini(should_fail=True))
+    with TestClient(app_err) as client:
+        resp_err = client.post("/api/voice/explain", json={"prompt": "Explain"})
+    assert resp_err.status_code == 503
+    assert resp_err.json()["code"] == "GEMINI_UNAVAILABLE"
+    assert "secret-internal-gemini-error-details" not in resp_err.text
