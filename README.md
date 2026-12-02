@@ -177,8 +177,8 @@ DICE-FINAL/
 
 Recent changes classified with wHACKiest commit prefixes:
 
+- **`whack`**: auto-open observability dashboard when desktop orb starts; add real-time application observability dashboard
 - **`scribble`**: update personalized README [skip ci]; update personalized README [skip ci]; update personalized README [skip ci]
-- **`whack`**: add real-time application observability dashboard
 <!-- whackiest:section:recent-activity:end -->
 
 ## Development
