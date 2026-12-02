@@ -11,6 +11,7 @@ from fastapi.responses import JSONResponse
 from app.adapters.research_engine import ResearchEngineAdapter, build_research_engine_adapter
 from app.agents.gatekeeper.agent import GatekeeperAgent
 from app.api.health import router as health_router
+from app.api.observability import router as observability_router
 from app.api.origins import get_allowed_origins
 from app.api.sessions import router as sessions_router
 from app.api.voice import router as voice_router
@@ -18,6 +19,7 @@ from app.api.websocket import router as websocket_router
 from app.auth.jwt import AuthError, JWTVerifier
 from app.config import Settings, get_settings
 from app.logging_config import configure_logging
+from app.observability import ObservabilityCollector, ObservabilityMiddleware
 from app.orchestration.coordinator import ResearchCoordinator
 from app.orchestration.job_manager import JobManager
 from app.orchestration.logbook import WorkflowLogbook
@@ -107,6 +109,7 @@ def create_app(
             content={"code": exc.code, "message": exc.message},
         )
 
+    application.add_middleware(ObservabilityMiddleware)
     application.add_middleware(
         CORSMiddleware,
         allow_origins=get_allowed_origins(cfg),
@@ -116,6 +119,7 @@ def create_app(
     )
 
     application.state.settings = cfg
+    application.state.observability = ObservabilityCollector()
     application.state.jwt_verifier = JWTVerifier(cfg)
     application.state.llm_client = llm_client
     application.state.ollama_client = llm_client
@@ -127,6 +131,7 @@ def create_app(
     application.state.session_store = store
 
     application.include_router(health_router)
+    application.include_router(observability_router)
     application.include_router(voice_router)
     application.include_router(sessions_router)
     application.include_router(websocket_router)

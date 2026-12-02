@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import logging
+import time
 from typing import Any
 
 from fastapi import APIRouter, WebSocket, WebSocketDisconnect
@@ -11,6 +12,7 @@ from pydantic import ValidationError
 from starlette.websockets import WebSocketDisconnected
 
 from app.auth.jwt import AuthError, authenticate_websocket
+from app.observability import resolve_device_id
 from app.models.events import (
     AddNoteCommand,
     BrowserResultCommand,
@@ -42,12 +44,55 @@ def _extract_bearer_subprotocol(websocket: WebSocket) -> str | None:
     return None
 
 
+def _extract_error_code(err: Any) -> str | None:
+    if isinstance(err, dict):
+        payload_err = err.get("payload")
+        if isinstance(payload_err, dict):
+            raw_code = payload_err.get("code")
+            if isinstance(raw_code, str) and raw_code:
+                return raw_code
+    return None
+
+
+def _record_ws_command_metric(
+    collector: Any,
+    job_manager: Any,
+    *,
+    command: Any,
+    err: Any,
+    cmd_start: float,
+    user_id: str,
+    device_id: str,
+    socket_id: int,
+) -> None:
+    if collector is None:
+        return
+    cmd_type = getattr(command, "type", type(command).__name__)
+    err_code = _extract_error_code(err)
+    collector.record_ws_command(
+        command_type=str(cmd_type),
+        status=err_code or "ok",
+        is_error=err_code is not None,
+        latency_ms=(time.perf_counter() - cmd_start) * 1000.0,
+        user_id=user_id,
+        device_id=device_id,
+        socket_id=socket_id,
+        error_code=err_code,
+        job_manager=job_manager,
+    )
+
+
 async def _run_command(
     job_manager: Any,
     websocket: WebSocket,
     user_id: str,
     command: Any,
     closed: asyncio.Event,
+    *,
+    collector: Any = None,
+    device_id: str = "",
+    socket_id: int = 0,
+    cmd_start: float | None = None,
 ) -> None:
     """Execute one job command; report errors to the socket, log unexpected failures.
 
@@ -58,9 +103,20 @@ async def _run_command(
     if closed.is_set() and not isinstance(command, StopResearchCommand):
         logger.debug("Dropping not-yet-started command after disconnect: %s", command.type)
         return
+    started = cmd_start if cmd_start is not None else time.perf_counter()
     try:
-        await asyncio.shield(
+        err = await asyncio.shield(
             asyncio.ensure_future(_execute_command(job_manager, websocket, user_id, command))
+        )
+        _record_ws_command_metric(
+            collector,
+            job_manager,
+            command=command,
+            err=err,
+            cmd_start=started,
+            user_id=user_id,
+            device_id=device_id,
+            socket_id=socket_id,
         )
     except asyncio.CancelledError:
         logger.debug("Command task cancelled: %s", getattr(command, "type", "?"))
@@ -69,7 +125,7 @@ async def _run_command(
 
 async def _execute_command(
     job_manager: Any, websocket: WebSocket, user_id: str, command: Any
-) -> None:
+) -> dict[str, Any] | None:
     try:
         err: dict[str, Any] | None = None
         if isinstance(command, SaveHighlightCommand):
@@ -117,23 +173,23 @@ async def _execute_command(
                 )
         if err is not None:
             await job_manager.send_to_socket(websocket, err)
+        return err
     except asyncio.CancelledError:
         raise
     except Exception:
         logger.exception("Unexpected error handling WebSocket command")
         payload = getattr(command, "payload", None)
+        err = make_error(
+            code="INTERNAL_ERROR",
+            message="Internal error while handling command.",
+            request_id=getattr(payload, "requestId", None),
+            command=getattr(command, "type", None),
+        )
         try:
-            await job_manager.send_to_socket(
-                websocket,
-                make_error(
-                    code="INTERNAL_ERROR",
-                    message="Internal error while handling command.",
-                    request_id=getattr(payload, "requestId", None),
-                    command=getattr(command, "type", None),
-                ),
-            )
+            await job_manager.send_to_socket(websocket, err)
         except Exception:
             logger.debug("Could not deliver INTERNAL_ERROR", exc_info=True)
+        return err
 
 
 @router.websocket("/ws/research")
@@ -146,14 +202,21 @@ async def research_websocket(websocket: WebSocket) -> None:
         return
 
     job_manager = websocket.app.state.job_manager
+    collector = getattr(websocket.app.state, "observability", None)
+    client_host = websocket.client.host if websocket.client else None
+    device_id = resolve_device_id(websocket.headers, client_host=client_host, user_id=user.user_id)
+    socket_id = id(websocket)
     subprotocol = _extract_bearer_subprotocol(websocket)
     await job_manager.connect(websocket, user_id=user.user_id, subprotocol=subprotocol)
+    if collector is not None:
+        collector.record_ws_connect(socket_id=socket_id, user_id=user.user_id, device_id=device_id)
 
     pending: set[asyncio.Task[None]] = set()
     closed = asyncio.Event()
     try:
         while True:
             raw = await websocket.receive_text()
+            cmd_start = time.perf_counter()
             try:
                 command = parse_client_command(raw)
             except (ValidationError, ValueError) as exc:
@@ -165,12 +228,26 @@ async def research_websocket(websocket: WebSocket) -> None:
                         message=f"Invalid client command: {exc}",
                     ),
                 )
+                if collector is not None:
+                    collector.record_ws_command(
+                        command_type="invalid_command",
+                        status="INVALID_COMMAND",
+                        is_error=True,
+                        latency_ms=(time.perf_counter() - cmd_start) * 1000.0,
+                        user_id=user.user_id,
+                        device_id=device_id,
+                        socket_id=socket_id,
+                        error_code="INVALID_COMMAND",
+                        job_manager=job_manager,
+                    )
                 continue
 
+            ws_error: dict[str, Any] | None = None
+            dispatched_async = False
             if isinstance(command, PingCommand):
                 await job_manager.send_to_socket(websocket, make_pong())
             elif isinstance(command, SubmitResearchCommand):
-                _, err = await job_manager.submit_job(
+                _, ws_error = await job_manager.submit_job(
                     request_id=command.payload.requestId,
                     query=command.payload.query,
                     mode=command.payload.mode,
@@ -178,8 +255,8 @@ async def research_websocket(websocket: WebSocket) -> None:
                     user_id=user.user_id,
                     command_id=command.payload.commandId,
                 )
-                if err is not None:
-                    await job_manager.send_to_socket(websocket, err)
+                if ws_error is not None:
+                    await job_manager.send_to_socket(websocket, ws_error)
             elif isinstance(
                 command,
                 (
@@ -192,8 +269,19 @@ async def research_websocket(websocket: WebSocket) -> None:
             ):
                 # These may await a browser round-trip; run off the receive loop so
                 # browser_result can still be read. command_lock serializes per job.
+                dispatched_async = True
                 task = asyncio.create_task(
-                    _run_command(job_manager, websocket, user.user_id, command, closed)
+                    _run_command(
+                        job_manager,
+                        websocket,
+                        user.user_id,
+                        command,
+                        closed,
+                        collector=collector,
+                        device_id=device_id,
+                        socket_id=socket_id,
+                        cmd_start=cmd_start,
+                    )
                 )
                 pending.add(task)
                 task.add_done_callback(pending.discard)
@@ -210,6 +298,18 @@ async def research_websocket(websocket: WebSocket) -> None:
                     user_id=user.user_id,
                 )
 
+            if not dispatched_async:
+                _record_ws_command_metric(
+                    collector,
+                    job_manager,
+                    command=command,
+                    err=ws_error,
+                    cmd_start=cmd_start,
+                    user_id=user.user_id,
+                    device_id=device_id,
+                    socket_id=socket_id,
+                )
+
     except (WebSocketDisconnect, WebSocketDisconnected):
         job_manager.disconnect(websocket)
     except Exception:
@@ -219,3 +319,5 @@ async def research_websocket(websocket: WebSocket) -> None:
         # Do not cancel in-flight commands (esp. stop_research): they finish shielded.
         # Not-yet-started ones see `closed` and drop themselves.
         closed.set()
+        if collector is not None:
+            collector.record_ws_disconnect(socket_id=socket_id)
