@@ -152,6 +152,34 @@ pub enum VoiceCommand {
     Mute,
     /// "you can talk again".
     Unmute,
+    /// "copy" / "copy summary" / "copy report" / "copy notes".
+    CopySummary,
+    /// "copy highlights" / "copy quotes" / "copy all highlights".
+    CopyHighlights,
+    /// "paste highlight" / "save clipboard" / "add highlight from clipboard".
+    PasteHighlight,
+    /// "export docx" / "export word" / "save docx".
+    ExportDocx,
+    /// "export" / "export markdown" / "export md".
+    ExportMarkdown,
+    /// "highlight the paragraph about pricing tiers" / "highlight paragraph 2".
+    HighlightMatch(String),
+    /// "open source 2" / "open the Forbes article".
+    OpenSourceTarget(String),
+    /// "go to source 3" / "switch to the Verge article".
+    JumpToSource(String),
+    /// "skip source 2" / "remove the Forbes source".
+    SkipSourceTarget(String),
+    /// "read my notes" / "show notes".
+    ReadNotes,
+    /// "check validation" / "is this verified".
+    ReadValidation,
+    /// "show history" / "open past sessions".
+    ToggleHistory,
+    /// "turn on hands-free" / "disable hands-free".
+    SetHandsFree(bool),
+    /// "summarize everything" / "what did we find so far".
+    SummarizeSession,
     /// A plain question while sources are still being discovered (a spoken hint, no action).
     StillSearching,
     /// Nothing intelligible was said.
@@ -466,7 +494,7 @@ fn is_open_source(w: &[&str]) -> bool {
     }
     let rest = rest.strip_prefix(&["me"]).unwrap_or(rest);
     match rest {
-        ["it" | "this" | "that"] => true,
+        ["it" | "this" | "that"] | ["source"] => true,
         [det @ .., noun] => {
             !det.is_empty()
                 && NOUNS.contains(noun)
@@ -560,7 +588,7 @@ fn strip_audio_tags(text: &str) -> String {
 
 fn is_polite_word(w: &str) -> bool {
     let w = w.to_lowercase();
-    matches!(w.as_str(), "okay" | "ok" | "hey" | "so" | "dice" | "please") || {
+    matches!(w.as_str(), "okay" | "ok" | "hey" | "so" | "dice" | "please" | "yeah" | "yes" | "well" | "alright" | "wait") || {
         let rep = |s: &str, c: char| !s.is_empty() && s.chars().all(|x| x == c);
         let n = w.chars().take_while(|&c| c == 'u').count();
         n > 0 && (rep(&w[n..], 'm') || rep(&w[n..], 'h'))
@@ -775,11 +803,361 @@ fn split_clauses(raw: &str) -> Vec<String> {
     clauses
 }
 
+fn is_copy_highlights(w: &[&str]) -> bool {
+    matches!(
+        w,
+        ["copy", "highlights" | "quotes"]
+            | ["copy", "all" | "my" | "the", "highlights" | "quotes"]
+    )
+}
+
+fn is_copy_summary(w: &[&str]) -> bool {
+    matches!(
+        w,
+        ["copy"]
+            | ["copy", "summary" | "report" | "notes"]
+            | ["copy", "the" | "my", "summary" | "report" | "notes"]
+            | ["copy", "to", "clipboard"]
+    )
+}
+
+fn is_paste_highlight(w: &[&str]) -> bool {
+    matches!(
+        w,
+        ["paste", "highlight"]
+            | ["paste", "a", "highlight"]
+            | ["save", "clipboard"]
+            | ["save", "from", "clipboard"]
+            | ["highlight", "clipboard"]
+            | ["paste", "from", "clipboard"]
+            | ["add", "highlight", "from", "clipboard"]
+    )
+}
+
+fn is_export_docx(w: &[&str]) -> bool {
+    matches!(
+        w,
+        ["export" | "save", "docx" | "word"]
+            | ["export" | "save", "as" | "to", "docx" | "word"]
+            | ["export" | "save", "word", "doc" | "document"]
+            | ["export" | "save", "as" | "to", "word", "doc" | "document"]
+    )
+}
+
+fn is_export_markdown(w: &[&str]) -> bool {
+    matches!(
+        w,
+        ["export"]
+            | ["export" | "save", "markdown" | "md"]
+            | ["export" | "save", "as" | "to", "markdown" | "md"]
+    )
+}
+
+fn strip_trailing_polite(text: &str) -> String {
+    let mut s = strip_edge_punctuation(text);
+    loop {
+        let lower = s.to_lowercase();
+        let mut stripped = false;
+        for tail in ["for me", "please", "thanks", "thank you", "now"] {
+            if let Some(head) = lower.strip_suffix(tail) {
+                let trimmed = head.trim_end_matches(|c: char| c.is_whitespace() || c == ',');
+                if trimmed.len() < head.len() {
+                    s = s[..trimmed.len()].to_string();
+                    stripped = true;
+                    break;
+                }
+            }
+        }
+        if !stripped {
+            break;
+        }
+    }
+    strip_edge_punctuation(&s)
+}
+
+fn is_ordinal(w: &str) -> bool {
+    matches!(
+        w,
+        "first" | "1st" | "second" | "2nd" | "third" | "3rd" | "fourth" | "4th"
+            | "fifth" | "5th" | "sixth" | "6th" | "seventh" | "7th" | "eighth" | "8th"
+            | "ninth" | "9th" | "tenth" | "10th" | "last" | "final"
+    )
+}
+
+fn parse_highlight_match(raw: &str) -> Option<VoiceCommand> {
+    let cleaned = strip_trailing_polite(strip_polite(raw));
+    let mut rest = None;
+    for verb in ["highlight", "save", "quote", "capture", "bookmark"] {
+        if let Some(r) = strip_prefix_ci(&cleaned, verb) {
+            if r.starts_with(char::is_whitespace) {
+                rest = Some(r.trim_start());
+                break;
+            }
+        }
+    }
+    let mut rest = rest?;
+    for art in ["the ", "this ", "that ", "a "] {
+        if let Some(r) = strip_prefix_ci(rest, art) {
+            rest = r.trim_start();
+            break;
+        }
+    }
+    const TARGET_NOUNS: [&str; 7] = [
+        "paragraph", "section", "part", "passage", "quote", "line", "sentence",
+    ];
+    let first_word_end = rest.find(char::is_whitespace).unwrap_or(rest.len());
+    let first_word = &rest[..first_word_end];
+    if is_ordinal(&first_word.to_lowercase()) {
+        let after_ord = rest[first_word_end..].trim_start();
+        let second_end = after_ord.find(char::is_whitespace).unwrap_or(after_ord.len());
+        let second = after_ord[..second_end].to_lowercase();
+        if TARGET_NOUNS.contains(&second.as_str()) {
+            let after_noun = after_ord[second_end..].trim_start();
+            if after_noun.is_empty() {
+                return Some(VoiceCommand::HighlightMatch(rest.to_string()));
+            }
+            rest = after_ord;
+        }
+    }
+    let mut matched_noun = false;
+    for noun in TARGET_NOUNS {
+        if let Some(r) = strip_prefix_ci(rest, noun) {
+            if r.is_empty() || r.starts_with(char::is_whitespace) {
+                rest = r.trim_start();
+                matched_noun = true;
+                if noun == "paragraph" && !rest.is_empty() {
+                    let num_tok = rest.split_whitespace().next().unwrap_or("");
+                    if num_tok.chars().all(|c| c.is_ascii_digit()) {
+                        return Some(VoiceCommand::HighlightMatch(format!("paragraph {num_tok}")));
+                    }
+                }
+                break;
+            }
+        }
+    }
+    if !matched_noun {
+        return None;
+    }
+    for rel in [
+        "that talks about ",
+        "talking about ",
+        "that mentions ",
+        "mentioning ",
+        "that discusses ",
+        "discussing ",
+        "regarding ",
+        "about ",
+        "with ",
+        "on ",
+    ] {
+        if let Some(topic) = strip_prefix_ci(rest, rel) {
+            let q = strip_edge_punctuation(topic);
+            if !q.is_empty() {
+                return Some(VoiceCommand::HighlightMatch(q));
+            }
+        }
+    }
+    None
+}
+
+fn clean_source_target(rest: &str) -> Option<String> {
+    let mut t = strip_trailing_polite(rest);
+    if let Some(r) = strip_prefix_ci(&t, "the ") {
+        t = r.trim_start().to_string();
+    }
+    let lower = t.to_lowercase();
+    if t.is_empty() || matches!(lower.as_str(), "this" | "that" | "it" | "this page" | "this source" | "source" | "page" | "next" | "next source" | "next one") {
+        return None;
+    }
+    Some(t)
+}
+
+fn parse_open_source_target(raw: &str) -> Option<VoiceCommand> {
+    let cleaned = strip_trailing_polite(strip_polite(raw));
+    for prefix in ["open", "show me", "show", "load"] {
+        if let Some(r) = strip_prefix_ci(&cleaned, prefix) {
+            if r.starts_with(char::is_whitespace) {
+                let raw_arg = r.trim_start();
+                let had_the = strip_prefix_ci(raw_arg, "the ").is_some();
+                if let Some(target) = clean_source_target(raw_arg) {
+                    let lower = target.to_lowercase();
+                    let has_num_or_ord = lower
+                        .split_whitespace()
+                        .any(|w| is_ordinal(w) || w.chars().all(|c| c.is_ascii_digit()));
+                    let has_named_source =
+                        had_the && TARGET_SOURCE_WORDS.iter().any(|w| lower.contains(w));
+                    if has_num_or_ord || has_named_source {
+                        return Some(VoiceCommand::OpenSourceTarget(target));
+                    }
+                }
+            }
+        }
+    }
+    None
+}
+
+const TARGET_SOURCE_WORDS: [&str; 8] = [
+    "source", "result", "article", "page", "site", "website", "paper", "document",
+];
+
+fn parse_jump_to_source(raw: &str) -> Option<VoiceCommand> {
+    let cleaned = strip_trailing_polite(strip_polite(raw));
+    for prefix in [
+        "go to",
+        "jump to",
+        "switch to",
+        "move to",
+        "navigate to",
+    ] {
+        if let Some(r) = strip_prefix_ci(&cleaned, prefix) {
+            if r.starts_with(char::is_whitespace) {
+                if let Some(target) = clean_source_target(r.trim_start()) {
+                    let lower = target.to_lowercase();
+                    let has_source_hint = TARGET_SOURCE_WORDS.iter().any(|w| lower.contains(w))
+                        || lower.split_whitespace().any(|w| is_ordinal(w) || w.chars().all(|c| c.is_ascii_digit()));
+                    if has_source_hint {
+                        return Some(VoiceCommand::JumpToSource(target));
+                    }
+                }
+            }
+        }
+    }
+    None
+}
+
+fn parse_skip_source_target(raw: &str) -> Option<VoiceCommand> {
+    let cleaned = strip_trailing_polite(strip_polite(raw));
+    for prefix in ["skip", "drop", "remove"] {
+        if let Some(r) = strip_prefix_ci(&cleaned, prefix) {
+            if r.starts_with(char::is_whitespace) {
+                if let Some(target) = clean_source_target(r.trim_start()) {
+                    let lower = target.to_lowercase();
+                    let has_source_hint = TARGET_SOURCE_WORDS.iter().any(|w| lower.contains(w))
+                        || lower.split_whitespace().any(|w| is_ordinal(w) || w.chars().all(|c| c.is_ascii_digit()));
+                    if has_source_hint {
+                        return Some(VoiceCommand::SkipSourceTarget(target));
+                    }
+                }
+            }
+        }
+    }
+    None
+}
+
+fn is_read_notes(w: &[&str]) -> bool {
+    matches!(
+        w,
+        ["read", "notes"]
+            | ["read", "my" | "the" | "all", "notes"]
+            | ["show", "notes"]
+            | ["show", "my" | "the" | "all", "notes"]
+            | ["list", "notes"]
+            | ["list", "my" | "the" | "all", "notes"]
+            | ["what", "notes", "did", "i", "take"]
+            | ["what", "are", "my", "notes"]
+    )
+}
+
+fn is_read_validation(w: &[&str]) -> bool {
+    matches!(
+        w,
+        ["check", "validation"]
+            | ["validation", "status"]
+            | ["is", "this", "verified"]
+            | ["is", "it", "verified"]
+            | ["check", "if", "verified"]
+            | ["any", "contradictions"]
+            | ["any", "contradictions", "or", "issues"]
+            | ["any", "issues"]
+            | ["did", "it", "pass", "validation"]
+    )
+}
+
+fn is_toggle_history(w: &[&str]) -> bool {
+    matches!(
+        w,
+        ["show", "history"]
+            | ["open", "history"]
+            | ["toggle", "history"]
+            | ["past", "sessions"]
+            | ["previous", "sessions"]
+            | ["open", "past", "sessions"]
+            | ["show", "past", "sessions"]
+            | ["open", "previous", "sessions"]
+            | ["show", "previous", "sessions"]
+    )
+}
+
+fn parse_hands_free(w: &[&str]) -> Option<bool> {
+    match w {
+        ["turn", "on", "hands", "free"]
+        | ["enable", "hands", "free"]
+        | ["start", "hands", "free"]
+        | ["hands", "free", "on"]
+        | ["enable", "conversation", "mode"]
+        | ["turn", "on", "conversation", "mode"] => Some(true),
+        ["turn", "off", "hands", "free"]
+        | ["disable", "hands", "free"]
+        | ["stop", "hands", "free"]
+        | ["hands", "free", "off"]
+        | ["disable", "conversation", "mode"]
+        | ["turn", "off", "conversation", "mode"] => Some(false),
+        _ => None,
+    }
+}
+
+fn is_summarize_session(w: &[&str]) -> bool {
+    matches!(
+        w,
+        ["summarize", "everything"]
+            | ["summarise", "everything"]
+            | ["summarize", "my" | "the" | "all", "highlights"]
+            | ["summarise", "my" | "the" | "all", "highlights"]
+            | ["summarize", "the" | "this", "session"]
+            | ["summarise", "the" | "this", "session"]
+            | ["what", "did", "we", "find", "so", "far"]
+            | ["what", "have", "we", "found", "so", "far"]
+    )
+}
+
 fn parse_clause(raw: &str) -> VoiceCommand {
     let owned = normalize_words(raw);
     let w: Vec<&str> = owned.iter().map(String::as_str).collect();
     if w.is_empty() {
         return VoiceCommand::Empty;
+    }
+    if is_copy_highlights(&w) {
+        return VoiceCommand::CopyHighlights;
+    }
+    if is_copy_summary(&w) {
+        return VoiceCommand::CopySummary;
+    }
+    if is_paste_highlight(&w) {
+        return VoiceCommand::PasteHighlight;
+    }
+    if is_export_docx(&w) {
+        return VoiceCommand::ExportDocx;
+    }
+    if is_export_markdown(&w) {
+        return VoiceCommand::ExportMarkdown;
+    }
+    if let Some(enabled) = parse_hands_free(&w) {
+        return VoiceCommand::SetHandsFree(enabled);
+    }
+    if is_toggle_history(&w) {
+        return VoiceCommand::ToggleHistory;
+    }
+    if is_read_notes(&w) {
+        return VoiceCommand::ReadNotes;
+    }
+    if is_read_validation(&w) {
+        return VoiceCommand::ReadValidation;
+    }
+    if is_summarize_session(&w) {
+        return VoiceCommand::SummarizeSession;
+    }
+    if let Some(hm) = parse_highlight_match(raw) {
+        return hm;
     }
     if is_save_highlight(&w) {
         return VoiceCommand::SaveHighlight;
@@ -787,14 +1165,23 @@ fn parse_clause(raw: &str) -> VoiceCommand {
     if is_next(&w) {
         return VoiceCommand::NextSource;
     }
+    if let Some(jump) = parse_jump_to_source(raw) {
+        return jump;
+    }
     if is_previous(&w) {
         return VoiceCommand::PreviousSource;
     }
     if is_open_source(&w) {
         return VoiceCommand::OpenSource;
     }
+    if let Some(open_t) = parse_open_source_target(raw) {
+        return open_t;
+    }
     if is_skip(&w) {
         return VoiceCommand::SkipSource;
+    }
+    if let Some(skip_t) = parse_skip_source_target(raw) {
+        return skip_t;
     }
     if is_stop_research(&w) {
         return VoiceCommand::StopResearch;
@@ -861,16 +1248,76 @@ pub fn parse_command(transcript: &str) -> VoiceCommand {
     last.clone()
 }
 
+fn is_session_contextual_query(q: &str) -> bool {
+    let lower = q.to_lowercase().replace('\u{2019}', "'");
+    const PHRASES: [&str; 17] = [
+        "this page",
+        "this source",
+        "this article",
+        "this site",
+        "this document",
+        "tl dr",
+        "tldr",
+        "key points",
+        "what does it say",
+        "what is this",
+        "what's this",
+        "what did we find",
+        "compare these",
+        "why is that",
+        "how does that",
+        "current source",
+        "current page",
+    ];
+    if PHRASES.iter().any(|p| lower.contains(p)) {
+        return true;
+    }
+    const WORDS: [&str; 13] = [
+        "this", "these", "it", "it's", "its", "above", "summarize", "summarise",
+        "explain", "highlights", "notes", "elaborate", "clarify",
+    ];
+    lower
+        .split(|c: char| !c.is_alphanumeric() && c != '\'')
+        .any(|w| WORDS.contains(&w))
+}
+
+fn is_discovering_status_query(q: &str) -> bool {
+    let lower = q.to_lowercase();
+    const PHRASES: [&str; 6] = [
+        "status",
+        "progress",
+        "are you done",
+        "still searching",
+        "how long",
+        "done yet",
+    ];
+    PHRASES.iter().any(|p| lower.contains(p))
+}
+
 /// Session-aware conversational command parser. Explicit commands (including "research X",
-/// "find sources on X", "look up X", "new search X") always win. Plain questions go to
-/// [`VoiceCommand::Explain`] while a source is available to talk about (`Reviewing` or
-/// `AwaitingReview`), get a [`VoiceCommand::StillSearching`] hint during `Discovering`, and
-/// otherwise stay a [`VoiceCommand::Query`] (a new research).
+/// "find sources on X", "look up X", "new search X") always win. During `Reviewing` or
+/// `AwaitingReview`, queries that reference the current page/source/session go to
+/// [`VoiceCommand::Explain`], while new-topic questions stay [`VoiceCommand::Query`] so
+/// the app can start a new research session automatically. During `Discovering`, explicit
+/// status checks return [`VoiceCommand::StillSearching`] and new topics return
+/// [`VoiceCommand::Research`].
 pub fn parse_conversational_command(text: &str, state: ResearchState) -> VoiceCommand {
     match parse_command(text) {
         VoiceCommand::Query(q) => match state {
-            ResearchState::Reviewing | ResearchState::AwaitingReview => VoiceCommand::Explain(q),
-            ResearchState::Discovering => VoiceCommand::StillSearching,
+            ResearchState::Reviewing | ResearchState::AwaitingReview => {
+                if is_session_contextual_query(&q) {
+                    VoiceCommand::Explain(q)
+                } else {
+                    VoiceCommand::Query(q)
+                }
+            }
+            ResearchState::Discovering => {
+                if is_discovering_status_query(&q) {
+                    VoiceCommand::StillSearching
+                } else {
+                    VoiceCommand::Research(q)
+                }
+            }
             _ => VoiceCommand::Query(q),
         },
         other => other,
@@ -1735,15 +2182,15 @@ mod tests {
         // why/how + pronoun: explain only with a source to talk about
         assert_eq!(route("why is this important?", S::Reviewing), VoiceCommand::Explain("why is this important".into()));
         assert_eq!(route("why is this important?", S::AwaitingReview), VoiceCommand::Explain("why is this important".into()));
-        assert_eq!(route("why is this important?", S::Discovering), VoiceCommand::StillSearching);
+        assert_eq!(route("why is this important?", S::Discovering), VoiceCommand::Research("why is this important".into()));
         assert_eq!(route("why is this important?", S::Idle), q("why is this important"));
         assert_eq!(route("why is this important?", S::Completed), q("why is this important"));
         // no session: why/how without or with nouns starts research
         assert_eq!(route("how does a message queue work?", S::Idle), q("how does a message queue work"));
         assert_eq!(route("how does a message queue work?", S::Completed), q("how does a message queue work"));
-        // plain questions
-        assert_eq!(route("what is the capital of France?", S::Reviewing), VoiceCommand::Explain("what is the capital of France".into()));
-        assert_eq!(route("what is the capital of France?", S::Discovering), VoiceCommand::StillSearching);
+        // plain new-topic questions auto-start new research instead of explaining or blocking
+        assert_eq!(route("what is the capital of France?", S::Reviewing), q("what is the capital of France"));
+        assert_eq!(route("what is the capital of France?", S::Discovering), VoiceCommand::Research("what is the capital of France".into()));
         assert_eq!(route("what is the capital of France?", S::Idle), q("what is the capital of France"));
     }
 
@@ -1950,13 +2397,185 @@ mod tests {
             VoiceCommand::Explain("explain quantum computing".into())
         );
         assert_eq!(
-            parse_conversational_command("how does lithium plating work?", S::Reviewing),
-            VoiceCommand::Explain("how does lithium plating work".into())
+            parse_conversational_command("how does that work?", S::Reviewing),
+            VoiceCommand::Explain("how does that work".into())
+        );
+        assert_eq!(
+            parse_conversational_command("what did we find?", S::AwaitingReview),
+            VoiceCommand::Explain("what did we find".into())
+        );
+        assert_eq!(
+            parse_conversational_command("compare these", S::Reviewing),
+            VoiceCommand::Explain("compare these".into())
+        );
+        assert_eq!(
+            parse_conversational_command("Quantum computing breakthroughs", S::Reviewing),
+            q("Quantum computing breakthroughs")
+        );
+        assert_eq!(
+            parse_conversational_command("Best coffee shops in Tokyo", S::Reviewing),
+            q("Best coffee shops in Tokyo")
+        );
+        assert_eq!(
+            parse_conversational_command("Who won the 2024 NBA Finals?", S::AwaitingReview),
+            q("Who won the 2024 NBA Finals")
+        );
+        assert_eq!(
+            parse_conversational_command("Tell me about Messi", S::Reviewing),
+            q("Tell me about Messi")
+        );
+        assert_eq!(
+            parse_conversational_command("are you done?", S::Discovering),
+            VoiceCommand::StillSearching
+        );
+        assert_eq!(
+            parse_conversational_command("still searching?", S::Discovering),
+            VoiceCommand::StillSearching
+        );
+        assert_eq!(
+            parse_conversational_command("how long will this take?", S::Discovering),
+            VoiceCommand::StillSearching
+        );
+        assert_eq!(
+            parse_conversational_command("Best coffee shops in Tokyo", S::Discovering),
+            VoiceCommand::Research("Best coffee shops in Tokyo".into())
         );
         assert_eq!(
             parse_conversational_command("search for solid state batteries", S::Reviewing),
             VoiceCommand::Research("solid state batteries".into())
         );
         assert_eq!(parse_conversational_command("skip this", S::Reviewing), VoiceCommand::SkipSource);
+    }
+
+    #[test]
+    fn clipboard_and_export_commands() {
+        for t in ["copy", "copy summary", "copy to clipboard", "copy report", "copy notes"] {
+            assert_eq!(parse_command(t), VoiceCommand::CopySummary, "{t}");
+        }
+        for t in ["copy highlights", "copy quotes", "copy all highlights"] {
+            assert_eq!(parse_command(t), VoiceCommand::CopyHighlights, "{t}");
+        }
+        for t in [
+            "paste highlight",
+            "save clipboard",
+            "highlight clipboard",
+            "add highlight from clipboard",
+        ] {
+            assert_eq!(parse_command(t), VoiceCommand::PasteHighlight, "{t}");
+        }
+        for t in ["export docx", "export word", "export as word", "save docx", "save word doc"] {
+            assert_eq!(parse_command(t), VoiceCommand::ExportDocx, "{t}");
+        }
+        for t in ["export markdown", "export md", "export"] {
+            assert_eq!(parse_command(t), VoiceCommand::ExportMarkdown, "{t}");
+        }
+        assert_eq!(
+            parse_conversational_command("export word", ResearchState::Reviewing),
+            VoiceCommand::ExportDocx
+        );
+        assert_eq!(
+            parse_conversational_command("copy highlights", ResearchState::Reviewing),
+            VoiceCommand::CopyHighlights
+        );
+    }
+
+    #[test]
+    fn quick_conversational_commands_and_targets() {
+        assert_eq!(
+            parse_command("highlight the paragraph about pricing tiers"),
+            VoiceCommand::HighlightMatch("pricing tiers".into())
+        );
+        assert_eq!(
+            parse_command("can you save the section that talks about battery life"),
+            VoiceCommand::HighlightMatch("battery life".into())
+        );
+        assert_eq!(
+            parse_command("quote the part mentioning latency"),
+            VoiceCommand::HighlightMatch("latency".into())
+        );
+        assert_eq!(
+            parse_command("highlight paragraph 2"),
+            VoiceCommand::HighlightMatch("paragraph 2".into())
+        );
+        assert_eq!(
+            parse_command("save the second paragraph"),
+            VoiceCommand::HighlightMatch("second paragraph".into())
+        );
+        assert_eq!(
+            parse_command("Yeah please highlight the paragraph about API pricing for me"),
+            VoiceCommand::HighlightMatch("API pricing".into())
+        );
+
+        assert_eq!(
+            parse_command("open source 2"),
+            VoiceCommand::OpenSourceTarget("source 2".into())
+        );
+        assert_eq!(
+            parse_command("open the second source"),
+            VoiceCommand::OpenSourceTarget("second source".into())
+        );
+        assert_eq!(
+            parse_command("open the Forbes article"),
+            VoiceCommand::OpenSourceTarget("Forbes article".into())
+        );
+        assert_eq!(parse_command("open source"), VoiceCommand::OpenSource);
+
+        assert_eq!(
+            parse_command("go to source 3"),
+            VoiceCommand::JumpToSource("source 3".into())
+        );
+        assert_eq!(
+            parse_command("jump to the second source"),
+            VoiceCommand::JumpToSource("second source".into())
+        );
+        assert_eq!(
+            parse_command("switch to the Verge article"),
+            VoiceCommand::JumpToSource("Verge article".into())
+        );
+        assert_eq!(parse_command("go to the next source"), VoiceCommand::NextSource);
+
+        assert_eq!(
+            parse_command("skip source 2"),
+            VoiceCommand::SkipSourceTarget("source 2".into())
+        );
+        assert_eq!(
+            parse_command("drop the second result"),
+            VoiceCommand::SkipSourceTarget("second result".into())
+        );
+        assert_eq!(
+            parse_command("remove the Forbes source"),
+            VoiceCommand::SkipSourceTarget("Forbes source".into())
+        );
+        assert_eq!(parse_command("skip this source"), VoiceCommand::SkipSource);
+
+        assert_eq!(parse_command("read my notes"), VoiceCommand::ReadNotes);
+        assert_eq!(parse_command("what notes did I take?"), VoiceCommand::ReadNotes);
+        assert_eq!(parse_command("show notes"), VoiceCommand::ReadNotes);
+
+        assert_eq!(parse_command("check validation"), VoiceCommand::ReadValidation);
+        assert_eq!(parse_command("is this verified?"), VoiceCommand::ReadValidation);
+        assert_eq!(parse_command("any contradictions or issues?"), VoiceCommand::ReadValidation);
+        assert_eq!(parse_command("validation status"), VoiceCommand::ReadValidation);
+
+        assert_eq!(parse_command("show history"), VoiceCommand::ToggleHistory);
+        assert_eq!(parse_command("open past sessions"), VoiceCommand::ToggleHistory);
+        assert_eq!(parse_command("previous sessions"), VoiceCommand::ToggleHistory);
+
+        assert_eq!(parse_command("turn on hands-free"), VoiceCommand::SetHandsFree(true));
+        assert_eq!(parse_command("enable conversation mode"), VoiceCommand::SetHandsFree(true));
+        assert_eq!(parse_command("turn off hands-free"), VoiceCommand::SetHandsFree(false));
+        assert_eq!(parse_command("disable hands-free"), VoiceCommand::SetHandsFree(false));
+
+        assert_eq!(parse_command("summarize everything"), VoiceCommand::SummarizeSession);
+        assert_eq!(parse_command("summarize my highlights"), VoiceCommand::SummarizeSession);
+        assert_eq!(parse_command("what did we find so far?"), VoiceCommand::SummarizeSession);
+
+        assert_eq!(
+            parse_conversational_command(
+                "Okay wait, yeah please highlight the paragraph about API pricing for me.",
+                ResearchState::Reviewing
+            ),
+            VoiceCommand::HighlightMatch("API pricing".into())
+        );
     }
 }

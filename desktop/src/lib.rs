@@ -2,6 +2,7 @@
 pub mod voice;
 pub mod sessions;
 pub mod auth;
+pub mod docx;
 pub mod ram;
 pub mod app;
 pub mod browser;

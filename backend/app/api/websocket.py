@@ -131,7 +131,11 @@ async def _execute_command(
         if isinstance(command, SaveHighlightCommand):
             err = await job_manager.save_highlight(
                 command.payload.requestId,
-                source_id=command.payload.sourceId,
+                source_id=command.payload.source_id,
+                text=command.payload.text,
+                title=command.payload.title,
+                url=command.payload.url,
+                match_query=command.payload.match_query,
                 user_id=user_id,
                 command_id=command.payload.commandId,
             )
@@ -149,14 +153,16 @@ async def _execute_command(
                 command.payload.requestId,
                 user_id=user_id,
                 command_id=command.payload.commandId,
-                source_id=command.payload.sourceId,
+                source_id=command.payload.source_id,
+                target_source_id=command.payload.target_source_id,
             )
         elif isinstance(command, SkipSourceCommand):
             err = await job_manager.skip_source(
                 command.payload.requestId,
                 user_id=user_id,
                 command_id=command.payload.commandId,
-                source_id=command.payload.sourceId,
+                source_id=command.payload.source_id,
+                target_source_id=command.payload.target_source_id,
             )
         elif isinstance(command, StopResearchCommand):
             stopped = await job_manager.stop_job(
@@ -254,6 +260,7 @@ async def research_websocket(websocket: WebSocket) -> None:
                     websocket=websocket,
                     user_id=user.user_id,
                     command_id=command.payload.commandId,
+                    replace_active=command.payload.replace_active,
                 )
                 if ws_error is not None:
                     await job_manager.send_to_socket(websocket, ws_error)

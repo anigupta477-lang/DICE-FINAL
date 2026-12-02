@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+from pathlib import Path
+
 import pytest
 
 from app.config import Settings
@@ -15,7 +17,7 @@ from app.models.research import (
 
 
 @pytest.fixture
-def test_settings() -> Settings:
+def test_settings(tmp_path: Path) -> Settings:
     return Settings(
         _env_file=None,
         dice_llm_provider="ollama",
@@ -25,6 +27,8 @@ def test_settings() -> Settings:
         ollama_health_timeout_seconds=1.0,
         ollama_max_retries=0,
         dice_research_engine_mode="mock",
+        dice_sessions_dir=str(tmp_path / "sessions"),
+        dice_logbook_path=str(tmp_path / "logs" / "workflow_logbook.jsonl"),
     )
 
 

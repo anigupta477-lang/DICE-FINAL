@@ -32,6 +32,7 @@ class SpeakRequest(BaseModel):
 class ExplainRequest(BaseModel):
     prompt: str = "Explain this"
     requestId: str | None = None
+    sessionId: str | None = None
     activeSourceTitle: str | None = None
     activeSourceUrl: str | None = None
     latestHighlight: str | None = None
@@ -127,9 +128,10 @@ async def explain_with_ollama(
     job_manager = request.app.state.job_manager
 
     context_parts: list[str] = []
+    target_id = payload.requestId or payload.sessionId
     snapshot = (
-        job_manager.get_state_snapshot(payload.requestId, user_id=user.user_id)
-        if payload.requestId
+        job_manager.get_state_snapshot(target_id, user_id=user.user_id)
+        if target_id
         else job_manager.get_state_snapshot(user_id=user.user_id)
     )
     snap_payload = snapshot.get("payload", {}) if isinstance(snapshot, dict) else {}
@@ -140,37 +142,68 @@ async def explain_with_ollama(
 
     source_title = payload.activeSourceTitle
     source_url = payload.activeSourceUrl
+    source_snippet: str | None = None
     active_source_id = snap_payload.get("activeSourceId")
     sources = snap_payload.get("sources") or []
-    if (not source_title or not source_url) and active_source_id and isinstance(sources, list):
+    other_titles: list[str] = []
+    if isinstance(sources, list):
         for src in sources:
-            if isinstance(src, dict) and src.get("id") == active_source_id:
+            if not isinstance(src, dict):
+                continue
+            if active_source_id and src.get("id") == active_source_id:
                 source_title = source_title or src.get("title")
                 source_url = source_url or src.get("url")
-                break
+                raw_snippet = src.get("snippet") or src.get("extractedSnippet") or src.get("extractedText")
+                if isinstance(raw_snippet, str) and raw_snippet.strip():
+                    source_snippet = raw_snippet.strip()[:600]
+            elif len(other_titles) < 5:
+                t = src.get("title")
+                if isinstance(t, str) and t.strip():
+                    other_titles.append(t.strip())
 
     if source_title:
         context_parts.append(f"Active source: {source_title}")
     if source_url:
         context_parts.append(f"Source URL: {source_url}")
+    if source_snippet:
+        context_parts.append(f"Active source excerpt: {source_snippet}")
+    if other_titles:
+        context_parts.append("Other session sources: " + "; ".join(other_titles))
 
-    highlight = payload.latestHighlight
-    if not highlight:
-        highlights = snap_payload.get("highlights") or []
-        if isinstance(highlights, list) and highlights:
-            last_hl = highlights[-1]
-            if isinstance(last_hl, dict):
-                highlight = last_hl.get("passage")
-    if highlight:
-        context_parts.append(f"Latest highlight: {highlight}")
+    highlights = snap_payload.get("highlights") or []
+    highlight_lines: list[str] = []
+    if isinstance(highlights, list):
+        for hl in highlights[-5:]:
+            if isinstance(hl, dict):
+                passage = hl.get("passage")
+                if isinstance(passage, str) and passage.strip():
+                    src_ref = hl.get("sourceTitle")
+                    prefix = f"[{src_ref}] " if isinstance(src_ref, str) and src_ref.strip() else ""
+                    highlight_lines.append(f"{prefix}{passage.strip()[:300]}")
+    if highlight_lines:
+        context_parts.append("Saved highlights:\n" + "\n".join(f"- {h}" for h in highlight_lines))
+    elif payload.latestHighlight:
+        context_parts.append(f"Latest highlight: {payload.latestHighlight}")
+
+    notes = snap_payload.get("notes") or []
+    note_lines: list[str] = []
+    if isinstance(notes, list):
+        for note in notes[-5:]:
+            if isinstance(note, dict):
+                text = note.get("text")
+                if isinstance(text, str) and text.strip():
+                    note_lines.append(text.strip()[:250])
+    if note_lines:
+        context_parts.append("User notes:\n" + "\n".join(f"- {n}" for n in note_lines))
 
     user_prompt = payload.prompt.strip() or "Explain this"
     if context_parts:
         user_prompt = f"{user_prompt}\n\nContext:\n" + "\n".join(context_parts)
 
     system_prompt = (
-        "You are DICE, a concise desktop research assistant. "
-        "Answer in 2 to 3 short, clear sentences suitable for spoken audio. "
+        "You are DICE, a concise conversational desktop research assistant. "
+        "Answer in 3 to 5 clear, source-grounded sentences suitable for spoken audio, "
+        "referencing the active source, saved highlights, user notes, or research topic when relevant. "
         "Do not use markdown formatting or bullet points."
     )
 

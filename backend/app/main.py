@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from contextlib import asynccontextmanager
+import logging
 
 from fastapi import FastAPI, Request
 from fastapi.middleware.cors import CORSMiddleware
@@ -30,6 +31,8 @@ from app.providers.ollama import OllamaClient
 from app.storage.base import SessionStoreProtocol
 from app.storage.postgres_store import PostgresSessionStore
 from app.storage.session_store import SessionStore
+
+logger = logging.getLogger(__name__)
 
 
 def _build_session_store(cfg: Settings) -> SessionStoreProtocol:
@@ -86,8 +89,10 @@ def create_app(
 
     @asynccontextmanager
     async def lifespan(app: FastAPI):
-        if cfg.dice_storage_backend in ("postgres", "supabase") or cfg.dice_browser_mode == "remote":
+        try:
             await job_manager.recover_active_jobs()
+        except Exception:
+            logger.exception("Startup job recovery failed; continuing with empty active jobs")
         yield
         await job_manager.shutdown()
         store.close()

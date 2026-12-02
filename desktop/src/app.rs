@@ -29,8 +29,8 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 const PANEL_MIN_H: f32 = 160.0;
-const PANEL_MAX_H: f32 = 640.0;
-const PANEL_INITIAL_H: f32 = 420.0;
+const PANEL_MAX_H: f32 = 760.0;
+const PANEL_INITIAL_H: f32 = 500.0;
 const DRAG_THRESHOLD: f32 = 4.0;
 const REOPEN_GUARD: Duration = Duration::from_millis(300);
 const SAVE_INTERVAL: Duration = Duration::from_millis(500);
@@ -355,6 +355,7 @@ pub enum Message {
     RamTick,
     RamSampled(RamSnapshot),
     Export,
+    ExportDocx,
     // services
     Service(Service, ServiceStatus),
     Ws(WsEvent),
@@ -364,9 +365,15 @@ pub enum Message {
     NoteChanged(String),
     Ask,
     SaveHighlight,
+    PasteHighlight,
+    ClipboardRead(Option<String>),
+    CopyHighlight(usize),
+    CopyHighlights,
+    CopyNote(usize),
     NextSource,
     SkipSource,
     AddNote,
+    OpenUrl(String),
     Stop,
     Copy,
     ClosePanel,
@@ -456,6 +463,20 @@ pub fn command_for(cmd: &VoiceCommand) -> Option<Command> {
         | VoiceCommand::Mute
         | VoiceCommand::Unmute
         | VoiceCommand::StillSearching
+        | VoiceCommand::CopySummary
+        | VoiceCommand::CopyHighlights
+        | VoiceCommand::PasteHighlight
+        | VoiceCommand::ExportDocx
+        | VoiceCommand::ExportMarkdown
+        | VoiceCommand::HighlightMatch(_)
+        | VoiceCommand::OpenSourceTarget(_)
+        | VoiceCommand::JumpToSource(_)
+        | VoiceCommand::SkipSourceTarget(_)
+        | VoiceCommand::ReadNotes
+        | VoiceCommand::ReadValidation
+        | VoiceCommand::ToggleHistory
+        | VoiceCommand::SetHandsFree(_)
+        | VoiceCommand::SummarizeSession
         | VoiceCommand::Empty => None,
     }
 }
@@ -579,14 +600,108 @@ fn short_id(r: &Research) -> String {
     if short.is_empty() { "session".into() } else { short }
 }
 
-/// Writes the markdown export to `~/Downloads/dice-research-<short-id>.md`.
-fn export_markdown(r: &Research) -> Result<PathBuf, String> {
+fn export_to_downloads(r: &Research, ext: &str, bytes: &[u8]) -> Result<PathBuf, String> {
     let home = std::env::var_os("HOME").or_else(|| std::env::var_os("USERPROFILE")).ok_or("no home directory")?;
     let dir = PathBuf::from(home).join("Downloads");
     std::fs::create_dir_all(&dir).map_err(|e| format!("Export failed: {e}"))?;
-    let path = dir.join(format!("dice-research-{}.md", short_id(r)));
-    std::fs::write(&path, markdown(r)).map_err(|e| format!("Export failed: {e}"))?;
+    let path = dir.join(format!("dice-research-{}.{ext}", short_id(r)));
+    std::fs::write(&path, bytes).map_err(|e| format!("Export failed: {e}"))?;
     Ok(path)
+}
+
+/// Writes the markdown export to `~/Downloads/dice-research-<short-id>.md`.
+fn export_markdown(r: &Research) -> Result<PathBuf, String> {
+    export_to_downloads(r, "md", markdown(r).as_bytes())
+}
+
+/// Writes the Word document export to `~/Downloads/dice-research-<short-id>.docx`.
+fn export_docx(r: &Research) -> Result<PathBuf, String> {
+    export_to_downloads(r, "docx", &crate::docx::build_docx(r))
+}
+
+fn formatted_highlights(r: &Research) -> String {
+    r.highlights
+        .iter()
+        .map(|h| {
+            if h.source_title.trim().is_empty() {
+                format!("\"{}\"", h.passage)
+            } else {
+                format!("\"{}\" — {}", h.passage, h.source_title)
+            }
+        })
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
+fn resolve_source_in<'a>(sources: &'a [SourceItem], target: &str) -> Option<&'a SourceItem> {
+    let t = target.trim().to_ascii_lowercase();
+    if t.is_empty() || sources.is_empty() {
+        return None;
+    }
+    if t == "last" || t == "final" {
+        return sources.last();
+    }
+    let word_idx = match t.as_str() {
+        "first" | "one" => Some(0),
+        "second" | "two" => Some(1),
+        "third" | "three" => Some(2),
+        "fourth" | "four" => Some(3),
+        "fifth" | "five" => Some(4),
+        "sixth" | "six" => Some(5),
+        "seventh" | "seven" => Some(6),
+        "eighth" | "eight" => Some(7),
+        "ninth" | "nine" => Some(8),
+        "tenth" | "ten" => Some(9),
+        _ => None,
+    };
+    if let Some(idx) = word_idx {
+        return sources.get(idx);
+    }
+    let digits = t
+        .strip_suffix("st")
+        .or_else(|| t.strip_suffix("nd"))
+        .or_else(|| t.strip_suffix("rd"))
+        .or_else(|| t.strip_suffix("th"))
+        .unwrap_or(&t);
+    if let Ok(n) = digits.parse::<usize>() {
+        if n >= 1 {
+            return sources.get(n - 1);
+        }
+        return None;
+    }
+    sources.iter().find(|s| {
+        s.title.to_ascii_lowercase().contains(&t)
+            || s.url.to_ascii_lowercase().contains(&t)
+            || s.domain.as_deref().is_some_and(|d| d.to_ascii_lowercase().contains(&t))
+    })
+}
+
+fn notes_speech(notes: &[crate::protocol::NoteItem]) -> String {
+    if notes.is_empty() {
+        return "No notes saved yet.".into();
+    }
+    let shown: Vec<String> = notes.iter().take(5).enumerate().map(|(i, n)| format!("{}. {}", i + 1, n.text)).collect();
+    let mut out = format!("{} note(s): {}", notes.len(), shown.join(" "));
+    if notes.len() > 5 {
+        out.push_str(&format!(" Plus {} more.", notes.len() - 5));
+    }
+    out
+}
+
+fn validation_summary_speech(status: ValidationStatus, notes: &str) -> String {
+    let label = match status {
+        ValidationStatus::Pending => "Pending",
+        ValidationStatus::Running => "Running",
+        ValidationStatus::Passed => "Passed",
+        ValidationStatus::Flagged => "Flagged",
+        ValidationStatus::Failed => "Failed",
+    };
+    let trimmed = notes.trim();
+    if trimmed.is_empty() {
+        format!("Validation status: {label}.")
+    } else {
+        format!("Validation status: {label}. {trimmed}")
+    }
 }
 
 fn boot() -> (App, Task<Message>) {
@@ -618,15 +733,21 @@ fn boot() -> (App, Task<Message>) {
         .filter(|t| !t.is_empty())
         .unwrap_or_else(services::generate_token);
     let sidecar_sup = Supervisor::default();
-    let sidecar_up = services::probe_health(services::sidecar_addr(), "dice-browser-sidecar");
-    let sidecar_status = start_service(
-        &sidecar_sup,
-        if sidecar_up { None } else { services::sidecar_spec(&token) },
-        Service::Sidecar,
-        &tx,
-        sidecar_up,
-        "browser sidecar not found",
-    );
+    let (sidecar_up, sidecar_status) = if crate::browser::use_playwright_sidecar() {
+        let up = services::probe_health(services::sidecar_addr(), "dice-browser-sidecar");
+        let status = start_service(
+            &sidecar_sup,
+            if up { None } else { services::sidecar_spec(&token) },
+            Service::Sidecar,
+            &tx,
+            up,
+            "browser sidecar not found",
+        );
+        (up, status)
+    } else {
+        (true, ServiceStatus::Ready { managed: false })
+    };
+    let _ = sidecar_up;
     let sidecar = SidecarClient { base_url: format!("http://127.0.0.1:{}", services::sidecar_port()), token };
 
     // SIGINT/SIGTERM/SIGHUP bypass the iced quit path; stop children so they are not orphaned.
@@ -777,6 +898,10 @@ impl App {
 
     fn needs_sign_in(&self) -> bool {
         self.auth_required == Some(true) && self.token.is_none()
+    }
+
+    fn sessions_ready(&self) -> bool {
+        self.connected() && self.auth_required.is_some() && !self.needs_sign_in()
     }
 
     fn voice_chip(&self) -> VoiceChip {
@@ -943,11 +1068,23 @@ impl App {
         !self.research.sources.iter().any(|s| s.status == SourceStatus::Queued && Some(s.id.as_str()) != active)
     }
 
-    /// Starts a new research job, stopping a running one first.
+    fn resolve_source(&self, target: &str) -> Option<&SourceItem> {
+        resolve_source_in(&self.displayed().sources, target)
+    }
+
+    /// Starts a new research job, atomically replacing any active one on the backend.
     fn start_research(&mut self, q: &str, by_voice: bool) {
+        self.speaker.stop();
+        self.speaking = false;
+        self.reopen_after_speech = false;
+        self.note.clear();
+        self.voice_error = None;
+        self.dice_line = None;
         if self.research.state.is_active() {
-            self.send(&Command::Stop);
-            self.research.state = ResearchState::Cancelled;
+            // Let `submit()` replace the active job atomically via `replaceActive: true`
+            // without racing `Command::Stop` ahead of `Command::Submit`.
+            self.research = Research::default();
+            self.agents = default_agents();
         }
         self.query = q.to_string();
         if let Err(e) = self.submit(q, by_voice) {
@@ -973,23 +1110,24 @@ impl App {
     fn run_voice_command(&mut self, cmd: VoiceCommand, by_voice: bool) -> Task<Message> {
         let r = &self.research;
         match &cmd {
-            VoiceCommand::Research(q) => self.start_research(q, by_voice),
-            VoiceCommand::Query(q) => {
-                if self.research.state.is_active() {
-                    return self.explain_query(q);
-                }
-                self.start_research(q, by_voice);
-            }
+            VoiceCommand::Research(q) | VoiceCommand::Query(q) => self.start_research(q, by_voice),
             VoiceCommand::StopSpeaking => {
                 self.speaker.stop();
                 self.reopen_after_speech = false;
             }
             VoiceCommand::Stop => {
                 self.reopen_after_speech = false;
-                if self.speaker.is_speaking() {
-                    self.speaker.stop();
-                } else if self.research.state.is_active() {
-                    self.send(&Command::Stop);
+                self.speaker.stop();
+                self.speaking = false;
+                if self.research.state.is_active() {
+                    let req_id = self.research.request_id.as_deref().unwrap_or("");
+                    if let Some(tx) = &self.ws_tx {
+                        let active = self.research.active_source_id.as_deref();
+                        let _ = tx.unbounded_send(protocol::encode_command(&Command::Stop, req_id, active));
+                    }
+                    self.research.step = "Stopping\u{2026}".into();
+                    self.voice_error = None;
+                    self.dice_line = Some("Stopping research\u{2026}".into());
                 }
             }
             VoiceCommand::Cancel => self.cancel_voice(),
@@ -1016,13 +1154,143 @@ impl App {
                 let line = self.last_spoken.clone().unwrap_or_else(|| "I haven't said anything yet.".into());
                 self.reply(by_voice, &line, false);
             }
-            // The backend has no previous-source or open-source command.
+            // The backend has no previous-source command yet, but we can open the active link directly.
             VoiceCommand::PreviousSource => self.reply(by_voice, "Going back isn't supported yet.", false),
-            VoiceCommand::OpenSource => self.reply(by_voice, "Opening a page by voice isn't supported yet.", false),
+            VoiceCommand::OpenSource => {
+                if let Some(url) = r.active_source().map(|s| s.url.clone()).filter(|u| !u.is_empty()) {
+                    match crate::browser::open_in_default_browser(&url) {
+                        Ok(()) => self.reply(by_voice, "Opened in your browser.", false),
+                        Err((_, msg)) => {
+                            self.export_msg = Some(msg.clone());
+                            self.reply(by_voice, &msg, false);
+                        }
+                    }
+                } else {
+                    self.reply(by_voice, "No active source link to open.", false);
+                }
+            }
             VoiceCommand::StillSearching => {
                 self.reply(by_voice, "Still looking for sources. Say status to check progress.", false);
             }
             VoiceCommand::Explain(prompt) => return self.explain_query(prompt),
+            VoiceCommand::CopySummary => {
+                let text = markdown(self.displayed());
+                self.export_msg = Some("Copied summary to clipboard".into());
+                self.reply(by_voice, "Copied summary to clipboard.", false);
+                return iced::clipboard::write(text);
+            }
+            VoiceCommand::CopyHighlights => {
+                let r = self.displayed();
+                if r.highlights.is_empty() {
+                    self.export_msg = Some("No highlights to copy.".into());
+                    self.reply(by_voice, "No highlights saved yet.", false);
+                } else {
+                    let count = r.highlights.len();
+                    let text = formatted_highlights(r);
+                    self.export_msg = Some(format!("Copied {count} highlight(s) to clipboard"));
+                    self.reply(by_voice, "Copied highlights to clipboard.", false);
+                    return iced::clipboard::write(text);
+                }
+            }
+            VoiceCommand::PasteHighlight => return iced::clipboard::read().map(Message::ClipboardRead),
+            VoiceCommand::ExportDocx => {
+                let res = export_docx(self.displayed());
+                match res {
+                    Ok(path) => {
+                        self.export_msg = Some(format!("Saved {}", path.display()));
+                        self.reply(by_voice, "Exported Word document.", false);
+                    }
+                    Err(e) => {
+                        self.export_msg = Some(e.clone());
+                        self.reply(by_voice, &e, false);
+                    }
+                }
+            }
+            VoiceCommand::ExportMarkdown => {
+                let res = export_markdown(self.displayed());
+                match res {
+                    Ok(path) => {
+                        self.export_msg = Some(format!("Saved {}", path.display()));
+                        self.reply(by_voice, "Exported Markdown.", false);
+                    }
+                    Err(e) => {
+                        self.export_msg = Some(e.clone());
+                        self.reply(by_voice, &e, false);
+                    }
+                }
+            }
+            VoiceCommand::HighlightMatch(q) => {
+                if !self.connected() || self.research.request_id.is_none() || !self.research.state.is_active() {
+                    self.reply(by_voice, "There's no active research. Say research followed by a topic.", false);
+                } else {
+                    self.send(&Command::SaveHighlightMatch { match_query: q.clone() });
+                    self.reply(by_voice, "Highlighting the matching paragraph.", false);
+                }
+            }
+            VoiceCommand::OpenSourceTarget(t) => {
+                if let Some((title, url)) = self.resolve_source(t).map(|s| (s.title.clone(), s.url.clone())).filter(|(_, u)| !u.is_empty()) {
+                    match crate::browser::open_in_default_browser(&url) {
+                        Ok(()) => self.reply(by_voice, &format!("Opened {title}."), false),
+                        Err((_, msg)) => {
+                            self.export_msg = Some(msg.clone());
+                            self.reply(by_voice, &msg, false);
+                        }
+                    }
+                } else {
+                    self.reply(by_voice, "Could not find that source.", false);
+                }
+            }
+            VoiceCommand::JumpToSource(t) => {
+                if let Some((id, title)) = self.resolve_source(t).map(|s| (s.id.clone(), s.title.clone())) {
+                    if !self.connected() || self.research.request_id.is_none() {
+                        self.reply(by_voice, "There's no active research. Say research followed by a topic.", false);
+                    } else {
+                        self.send(&Command::JumpToSource { target_source_id: id });
+                        self.reply(by_voice, &format!("Switching to {title}."), false);
+                    }
+                } else {
+                    self.reply(by_voice, "Could not find that source.", false);
+                }
+            }
+            VoiceCommand::SkipSourceTarget(t) => {
+                if let Some((id, title)) = self.resolve_source(t).map(|s| (s.id.clone(), s.title.clone())) {
+                    if !self.connected() || self.research.request_id.is_none() {
+                        self.reply(by_voice, "There's no active research. Say research followed by a topic.", false);
+                    } else {
+                        self.send(&Command::SkipTargetSource { target_source_id: id });
+                        self.reply(by_voice, &format!("Skipped {title}."), false);
+                    }
+                } else {
+                    self.reply(by_voice, "Could not find that source.", false);
+                }
+            }
+            VoiceCommand::ReadNotes => {
+                let line = notes_speech(&self.displayed().notes);
+                self.reply(by_voice, &line, false);
+            }
+            VoiceCommand::ReadValidation => {
+                let d = self.displayed();
+                let line = validation_summary_speech(d.validation, &d.validation_notes);
+                self.reply(by_voice, &line, false);
+            }
+            VoiceCommand::ToggleHistory => {
+                self.view = PanelView::History;
+                self.reply(by_voice, "Showing saved sessions.", false);
+                let open = self.open_panel();
+                let load = self.load_history();
+                return Task::batch([open, load]);
+            }
+            VoiceCommand::SetHandsFree(on) => {
+                self.conversation_mode = *on;
+                if !on {
+                    self.reopen_after_speech = false;
+                }
+                let msg = if *on { "Hands-free mode enabled." } else { "Hands-free mode disabled." };
+                self.reply(by_voice, msg, false);
+            }
+            VoiceCommand::SummarizeSession => {
+                return self.explain_query("Summarize our key findings, highlights, and notes from this research session.");
+            }
             VoiceCommand::Empty => {
                 self.reply(by_voice, UNCLEAR_SPEECH, true);
             }
@@ -1308,6 +1576,9 @@ impl App {
                     self.email = s.email.clone();
                     self.token = Some(s.access_token);
                 }
+                if !self.history_loaded && self.sessions_ready() {
+                    return self.load_history();
+                }
             }
             Message::EmailChanged(v) => self.email_input = v,
             Message::PasswordChanged(v) => self.password_input = v,
@@ -1335,6 +1606,9 @@ impl App {
                         self.auth_error = None;
                         self.history_loaded = false;
                         self.history_error = None;
+                        if self.sessions_ready() {
+                            return self.load_history();
+                        }
                     }
                     Err(e) => self.auth_error = Some(e),
                 }
@@ -1409,6 +1683,10 @@ impl App {
                 Ok(path) => self.export_msg = Some(format!("Saved {}", path.display())),
                 Err(e) => self.export_msg = Some(e),
             },
+            Message::ExportDocx => match export_docx(self.displayed()) {
+                Ok(path) => self.export_msg = Some(format!("Saved {}", path.display())),
+                Err(e) => self.export_msg = Some(e),
+            },
             Message::Service(which, status) => {
                 match which {
                     Service::Backend => self.backend_status = status,
@@ -1436,6 +1714,44 @@ impl App {
                 }
             }
             Message::SaveHighlight => self.send(&Command::SaveHighlight),
+            Message::PasteHighlight => return iced::clipboard::read().map(Message::ClipboardRead),
+            Message::ClipboardRead(opt) => {
+                let text = opt.map(|s| s.trim().to_string()).unwrap_or_default();
+                if text.is_empty() {
+                    self.export_msg = Some("Clipboard is empty.".into());
+                } else if !self.connected() || self.research.request_id.is_none() || !self.research.state.is_active() {
+                    let msg = "Start or resume an active research session to save a clipboard highlight.";
+                    self.export_msg = Some(msg.into());
+                    self.voice_error = Some(msg.into());
+                } else {
+                    self.send(&Command::SaveHighlightText { text });
+                    self.export_msg = Some("Saved highlight from clipboard.".into());
+                    self.voice_error = None;
+                }
+            }
+            Message::CopyHighlight(idx) => {
+                if let Some(h) = self.displayed().highlights.get(idx) {
+                    let text = h.passage.clone();
+                    self.export_msg = Some("Copied highlight to clipboard".into());
+                    return iced::clipboard::write(text);
+                }
+            }
+            Message::CopyHighlights => {
+                let r = self.displayed();
+                if !r.highlights.is_empty() {
+                    let count = r.highlights.len();
+                    let text = formatted_highlights(r);
+                    self.export_msg = Some(format!("Copied {count} highlight(s) to clipboard"));
+                    return iced::clipboard::write(text);
+                }
+            }
+            Message::CopyNote(idx) => {
+                if let Some(n) = self.displayed().notes.get(idx) {
+                    let text = n.text.clone();
+                    self.export_msg = Some("Copied note to clipboard".into());
+                    return iced::clipboard::write(text);
+                }
+            }
             Message::NextSource => self.send(&Command::NextSource),
             Message::SkipSource => self.send(&Command::SkipSource),
             Message::AddNote => {
@@ -1445,8 +1761,32 @@ impl App {
                     self.note.clear();
                 }
             }
-            Message::Stop => self.send(&Command::Stop),
-            Message::Copy => return iced::clipboard::write(markdown(self.displayed())),
+            Message::OpenUrl(url) => {
+                if let Err((_, msg)) = crate::browser::open_in_default_browser(&url) {
+                    self.export_msg = Some(msg);
+                }
+            }
+            Message::Stop => {
+                self.reopen_after_speech = false;
+                self.speaker.stop();
+                self.speaking = false;
+                if let Some(tx) = &self.ws_tx {
+                    let req_id = self.research.request_id.as_deref().unwrap_or("");
+                    let active = self.research.active_source_id.as_deref();
+                    let _ = tx.unbounded_send(protocol::encode_command(&Command::Stop, req_id, active));
+                }
+                if self.research.state.is_active() {
+                    self.research.step = "Stopping\u{2026}".into();
+                }
+                self.voice_error = None;
+                self.dice_line = Some("Stopping research\u{2026}".into());
+                self.recompute_visual();
+            }
+            Message::Copy => {
+                let text = markdown(self.displayed());
+                self.export_msg = Some("Copied to clipboard".into());
+                return iced::clipboard::write(text);
+            }
             Message::ClosePanel => return self.close_panel(),
             Message::Quit => return self.begin_shutdown(),
             Message::ExitNow => return iced::exit(),
@@ -1568,11 +1908,15 @@ impl App {
     fn on_ws(&mut self, event: WsEvent) -> Task<Message> {
         match event {
             WsEvent::Connected(tx) => {
+                let req_id = self.research.request_id.as_deref().unwrap_or("");
+                let active = self.research.active_source_id.as_deref();
+                let _ = tx.unbounded_send(protocol::encode_command(&Command::RequestState, req_id, active));
                 self.ws_tx = Some(tx);
                 self.ws_state = WsState::Connected;
                 self.offline_since = None;
-                if self.research.request_id.is_some() {
-                    self.send(&Command::RequestState);
+                if !self.history_loaded && self.sessions_ready() {
+                    self.recompute_visual();
+                    return self.load_history();
                 }
             }
             WsEvent::Disconnected(mut reason) => {
@@ -1621,6 +1965,8 @@ impl App {
                     if adopting {
                         self.view = PanelView::Live;
                         self.viewing = None;
+                        self.agents = default_agents();
+                        self.voice_error = None;
                         if !std::mem::take(&mut self.busy_notice) {
                             self.dice_line = Some(format!("Resumed a previous search: {}", self.research.query));
                         }
@@ -1791,19 +2137,24 @@ impl App {
             button(text("Stop").size(12))
                 .on_press_maybe((live && r.state.is_active()).then_some(Message::Stop))
                 .style(theme::secondary_button)
-                .padding([4, 10]),
+                .padding([4, 8]),
             button(text("Copy").size(12))
                 .on_press_maybe(has_content.then_some(Message::Copy))
                 .style(theme::secondary_button)
-                .padding([4, 10]),
-            button(text("Export").size(12))
+                .padding([4, 8]),
+            button(text("Export MD").size(12))
                 .on_press_maybe(has_content.then_some(Message::Export))
                 .style(theme::secondary_button)
-                .padding([4, 10]),
+                .padding([4, 8]),
+            button(text("Export DOCX").size(12))
+                .on_press_maybe(has_content.then_some(Message::ExportDocx))
+                .style(theme::secondary_button)
+                .padding([4, 8]),
             space::horizontal(),
-            button(text("Quit DICE").size(12)).on_press(Message::Quit).style(theme::danger_button).padding([4, 10]),
+            button(text("Quit").size(12)).on_press(Message::Quit).style(theme::danger_button).padding([4, 8]),
         ]
-        .spacing(6);
+        .spacing(4)
+        .align_y(iced::Alignment::Center);
         body = body.push(actions);
         if let Some(m) = &self.export_msg {
             body = body.push(text(m.clone()).size(11).color(SECONDARY));
@@ -1950,7 +2301,7 @@ impl App {
         }
         let (mic_label, mic_style): (&str, Box<dyn Fn(&Theme, button::Status) -> button::Style>) =
             if self.listening {
-                ("Stop", Box::new(theme::primary_button(theme::ACCENT_LISTENING)))
+                ("Send", Box::new(theme::primary_button(theme::ACCENT_LISTENING)))
             } else if self.speaking {
                 ("Reply", Box::new(theme::primary_button(theme::ACCENT_SPEAKING)))
             } else {
@@ -2081,6 +2432,10 @@ impl App {
                         .on_press_maybe(can_review.then_some(Message::SaveHighlight))
                         .style(theme::primary_button(ctl))
                         .padding([4, 8]),
+                    button(text("Open").size(12))
+                        .on_press_maybe((!src.url.is_empty()).then(|| Message::OpenUrl(src.url.clone())))
+                        .style(theme::secondary_button)
+                        .padding([4, 8]),
                     button(text("Next").size(12))
                         .on_press_maybe(can_review.then_some(Message::NextSource))
                         .style(theme::secondary_button)
@@ -2111,6 +2466,10 @@ impl App {
                     text(g).size(12).color(c),
                     text(s.title.clone()).size(12).color(INK).width(Length::Fill),
                     text(l).size(10).color(c),
+                    button(text("Open").size(10))
+                        .on_press_maybe((!s.url.is_empty()).then(|| Message::OpenUrl(s.url.clone())))
+                        .style(theme::secondary_button)
+                        .padding([2, 6]),
                 ]
                 .spacing(6)
                 .align_y(iced::Alignment::Center)
@@ -2119,14 +2478,64 @@ impl App {
             .spacing(3)
             .padding(iced::Padding { top: 0.0, right: 10.0, bottom: 0.0, left: 0.0 });
             body = body.push(text("Sources").size(11).color(SECONDARY));
-            body = body.push(container(scrollable(list)).max_height(if interactive { 100 } else { 160 }));
+            body = body.push(container(scrollable(list)).max_height(if interactive { 180 } else { 240 }));
         }
-        if !r.highlights.is_empty() {
-            let list =
-                column(r.highlights.iter().map(|h| text(format!("\u{201C}{}\u{201D}", h.passage)).size(12).color(INK).into()))
-                    .spacing(4);
-            body = body.push(text("Highlights").size(11).color(SECONDARY));
-            body = body.push(container(scrollable(list)).max_height(if interactive { 90 } else { 140 }));
+        if !r.highlights.is_empty() || (interactive && r.state.is_active()) {
+            let can_paste = interactive && self.connected() && r.state.is_active();
+            let header = row![
+                text(format!("Highlights ({})", r.highlights.len())).size(11).color(SECONDARY),
+                space::horizontal(),
+                button(text("Paste clip").size(10))
+                    .on_press_maybe(can_paste.then_some(Message::PasteHighlight))
+                    .style(theme::secondary_button)
+                    .padding([2, 6]),
+                button(text("Copy all").size(10))
+                    .on_press_maybe((!r.highlights.is_empty()).then_some(Message::CopyHighlights))
+                    .style(theme::secondary_button)
+                    .padding([2, 6]),
+            ]
+            .spacing(6)
+            .align_y(iced::Alignment::Center);
+            body = body.push(header);
+            if !r.highlights.is_empty() {
+                let list = column(r.highlights.iter().enumerate().map(|(idx, h)| {
+                    let mut card_col = column![text(format!("\u{201C}{}\u{201D}", h.passage)).size(12).color(INK)].spacing(2);
+                    if !h.source_title.trim().is_empty() {
+                        card_col = card_col.push(text(h.source_title.clone()).size(10).color(SECONDARY));
+                    }
+                    let card_row = row![
+                        card_col.width(Length::Fill),
+                        button(text("Copy").size(10))
+                            .on_press(Message::CopyHighlight(idx))
+                            .style(theme::secondary_button)
+                            .padding([2, 6]),
+                    ]
+                    .spacing(6)
+                    .align_y(iced::Alignment::Center);
+                    container(card_row).padding(6).width(Length::Fill).style(theme::card_style).into()
+                }))
+                .spacing(4)
+                .padding(iced::Padding { top: 0.0, right: 10.0, bottom: 0.0, left: 0.0 });
+                body = body.push(container(scrollable(list)).max_height(if interactive { 140 } else { 200 }));
+            }
+        }
+        if !r.notes.is_empty() {
+            let list = column(r.notes.iter().enumerate().map(|(idx, n)| {
+                let note_row = row![
+                    text(n.text.clone()).size(12).color(INK).width(Length::Fill),
+                    button(text("Copy").size(10))
+                        .on_press(Message::CopyNote(idx))
+                        .style(theme::secondary_button)
+                        .padding([2, 6]),
+                ]
+                .spacing(6)
+                .align_y(iced::Alignment::Center);
+                container(note_row).padding(6).width(Length::Fill).style(theme::card_style).into()
+            }))
+            .spacing(4)
+            .padding(iced::Padding { top: 0.0, right: 10.0, bottom: 0.0, left: 0.0 });
+            body = body.push(text(format!("Notes ({})", r.notes.len())).size(11).color(SECONDARY));
+            body = body.push(container(scrollable(list)).max_height(if interactive { 110 } else { 160 }));
         }
         body.into()
     }
@@ -2286,5 +2695,28 @@ mod tests {
         assert_eq!(rows[1].status, "running");
         assert_eq!(rows[1].detail.as_deref(), Some("x"));
         assert_eq!(rows[0].status, "idle");
+    }
+
+    #[test]
+    fn resolves_sources_and_formats_notes_validation() {
+        let sources = vec![
+            SourceItem { id: "s1".into(), title: "Forbes Guide".into(), url: "https://forbes.com/a".into(), domain: Some("forbes.com".into()), ..Default::default() },
+            SourceItem { id: "s2".into(), title: "The Verge Review".into(), url: "https://theverge.com/b".into(), domain: Some("theverge.com".into()), ..Default::default() },
+            SourceItem { id: "s3".into(), title: "Ars Technica".into(), url: "https://arstechnica.com/c".into(), domain: Some("arstechnica.com".into()), ..Default::default() },
+        ];
+        assert_eq!(resolve_source_in(&sources, "first").map(|s| s.id.as_str()), Some("s1"));
+        assert_eq!(resolve_source_in(&sources, "2nd").map(|s| s.id.as_str()), Some("s2"));
+        assert_eq!(resolve_source_in(&sources, "3").map(|s| s.id.as_str()), Some("s3"));
+        assert_eq!(resolve_source_in(&sources, "last").map(|s| s.id.as_str()), Some("s3"));
+        assert_eq!(resolve_source_in(&sources, "verge").map(|s| s.id.as_str()), Some("s2"));
+        assert_eq!(resolve_source_in(&sources, "arstechnica.com").map(|s| s.id.as_str()), Some("s3"));
+        assert_eq!(resolve_source_in(&sources, "99").map(|s| s.id.as_str()), None);
+
+        assert_eq!(notes_speech(&[]), "No notes saved yet.");
+        let notes = vec![crate::protocol::NoteItem { id: "n1".into(), text: "Check pricing".into(), ..Default::default() }];
+        assert_eq!(notes_speech(&notes), "1 note(s): 1. Check pricing");
+
+        assert_eq!(validation_summary_speech(ValidationStatus::Passed, "All claims verified."), "Validation status: Passed. All claims verified.");
+        assert_eq!(validation_summary_speech(ValidationStatus::Pending, ""), "Validation status: Pending.");
     }
 }

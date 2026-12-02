@@ -118,6 +118,11 @@ pub fn resolve_sidecar_paths_from(start_dirs: &[PathBuf]) -> Option<(PathBuf, Pa
 
 pub fn backend_spec() -> Option<ServiceSpec> {
     let (backend_dir, python) = resolve_backend_paths_from(&start_dirs())?;
+    let envs = if crate::browser::use_playwright_sidecar() {
+        vec![]
+    } else {
+        vec![("DICE_BROWSER_MODE".to_string(), OsString::from("remote"))]
+    };
     Some(ServiceSpec {
         name: "dice-backend",
         program: python,
@@ -127,7 +132,7 @@ pub fn backend_spec() -> Option<ServiceSpec> {
             .chain([BACKEND_PORT.to_string()])
             .collect(),
         cwd: backend_dir,
-        envs: vec![],
+        envs,
         health: Arc::new(|| probe_health(backend_addr(), "dice-backend")),
     })
 }
@@ -228,5 +233,15 @@ mod tests {
         assert_eq!(sdir, root.join("sidecar"));
         assert_eq!(spy, bp, "falls back to backend venv");
         let _ = fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn backend_spec_sets_remote_browser_mode_by_default() {
+        if !crate::browser::use_playwright_sidecar() {
+            let spec = backend_spec().expect("backend_spec should resolve from workspace");
+            assert!(spec
+                .envs
+                .contains(&("DICE_BROWSER_MODE".to_string(), OsString::from("remote"))));
+        }
     }
 }

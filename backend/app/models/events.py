@@ -5,7 +5,7 @@ from __future__ import annotations
 from datetime import datetime, timezone
 from typing import Annotated, Any, Literal, Union
 
-from pydantic import BaseModel, Field, TypeAdapter, field_validator
+from pydantic import BaseModel, ConfigDict, Field, TypeAdapter, field_validator
 
 from app.models.research import (
     CitationItem,
@@ -53,10 +53,13 @@ def _strip_non_empty(value: str, field_name: str = "value") -> str:
 
 
 class SubmitResearchPayload(BaseModel):
+    model_config = ConfigDict(populate_by_name=True)
+
     requestId: str
     query: str
     mode: Literal["voice", "text"] = "text"
     commandId: str | None = None
+    replace_active: bool = Field(default=False, alias="replaceActive")
 
     @field_validator("requestId", "query")
     @classmethod
@@ -75,18 +78,40 @@ class RequestIdPayload(BaseModel):
 
 
 class SaveHighlightPayload(BaseModel):
+    model_config = ConfigDict(populate_by_name=True)
+
     requestId: str
-    sourceId: str | None = None
+    source_id: str | None = Field(default=None, alias="sourceId")
     commandId: str | None = None
+    text: str | None = None
+    title: str | None = None
+    url: str | None = None
+    match_query: str | None = Field(default=None, alias="matchQuery")
+
+    @property
+    def sourceId(self) -> str | None:
+        return self.source_id
 
     @field_validator("requestId")
     @classmethod
     def _non_empty_req(cls, value: str) -> str:
         return _strip_non_empty(value, "requestId")
 
-    @field_validator("sourceId")
+    @field_validator("source_id")
     @classmethod
     def _clean_source_id(cls, value: str | None) -> str | None:
+        if value is None:
+            return None
+        stripped = value.strip()
+        return stripped or None
+
+
+class SourceNavPayload(SaveHighlightPayload):
+    target_source_id: str | None = Field(default=None, alias="targetSourceId")
+
+    @field_validator("target_source_id")
+    @classmethod
+    def _clean_target_source_id(cls, value: str | None) -> str | None:
         if value is None:
             return None
         stripped = value.strip()
@@ -169,12 +194,12 @@ class AddNoteCommand(BaseModel):
 
 class NextSourceCommand(BaseModel):
     type: Literal["next_source"]
-    payload: SaveHighlightPayload
+    payload: SourceNavPayload
 
 
 class SkipSourceCommand(BaseModel):
     type: Literal["skip_source"]
-    payload: SaveHighlightPayload
+    payload: SourceNavPayload
 
 
 class StopResearchCommand(BaseModel):

@@ -248,3 +248,93 @@ def test_explain_returns_503_when_ollama_unreachable():
     assert resp.status_code == 503
     assert resp.json()["code"] == "OLLAMA_UNAVAILABLE"
     assert resp.json()["available"] is False
+
+
+@respx.mock
+def test_explain_includes_full_session_context(tmp_path: Path):
+    import json
+
+    from app.models.jobs import JobRecord
+    from app.models.research import HighlightItem, NoteItem, SourceItem
+    from app.storage.session_store import SessionStore
+
+    captured_body: dict = {}
+
+    def _capture(request: httpx.Request) -> httpx.Response:
+        nonlocal captured_body
+        captured_body = json.loads(request.content.decode("utf-8"))
+        return httpx.Response(200, json={"message": {"content": "Grounded explanation."}})
+
+    respx.post("http://127.0.0.1:11434/api/chat").mock(side_effect=_capture)
+
+    store = SessionStore(tmp_path / "sessions")
+    store.save_job(
+        JobRecord(
+            request_id="req-rich-explain",
+            query="quantum error correction",
+            user_id="local",
+            state="reviewing",
+            active_source_id="src-1",
+            sources=[
+                SourceItem(
+                    id="src-1",
+                    url="https://qec.example.org/1",
+                    title="Surface Codes Overview",
+                    domain="qec.example.org",
+                    order=1,
+                    status="reviewing",
+                ),
+                SourceItem(
+                    id="src-2",
+                    url="https://qec.example.org/2",
+                    title="Fault Tolerant Thresholds",
+                    domain="qec.example.org",
+                    order=2,
+                    status="queued",
+                ),
+            ],
+            highlights=[
+                HighlightItem(
+                    id="hl-1",
+                    requestId="req-rich-explain",
+                    sourceId="src-1",
+                    sourceTitle="Surface Codes Overview",
+                    sourceUrl="https://qec.example.org/1",
+                    passage="Surface codes achieve a threshold near 1 percent.",
+                    capturedAt="2026-12-01T00:00:00Z",
+                )
+            ],
+            notes=[
+                NoteItem(
+                    id="note-1",
+                    requestId="req-rich-explain",
+                    sourceId="src-1",
+                    text="Compare with LDPC codes later.",
+                    createdAt="2026-12-01T00:00:01Z",
+                )
+            ],
+        ),
+        user_id="local",
+    )
+
+    cfg = _make_voice_settings(ollama_model="qwen3:8b").model_copy(
+        update={
+            "dice_sessions_dir": str(tmp_path / "sessions"),
+            "dice_logbook_path": str(tmp_path / "logbook.jsonl"),
+        }
+    )
+    app = create_app(settings=cfg, ollama_client=OllamaClient(cfg), session_store=store)
+    with TestClient(app) as client:
+        resp = client.post(
+            "/api/voice/explain",
+            json={"prompt": "Summarize what we found", "sessionId": "req-rich-explain"},
+        )
+
+    assert resp.status_code == 200
+    assert resp.json()["text"] == "Grounded explanation."
+    user_msg = next(m["content"] for m in captured_body["messages"] if m["role"] == "user")
+    assert "quantum error correction" in user_msg
+    assert "Surface Codes Overview" in user_msg
+    assert "Fault Tolerant Thresholds" in user_msg
+    assert "Surface codes achieve a threshold near 1 percent." in user_msg
+    assert "Compare with LDPC codes later." in user_msg

@@ -39,3 +39,4 @@ class JobRecord:
     command_lock: asyncio.Lock = field(default_factory=asyncio.Lock)
     browser_session: Any = None
     task: asyncio.Task[None] | None = None
+    paragraph_cache: dict[str, list[str]] = field(default_factory=dict, repr=False)

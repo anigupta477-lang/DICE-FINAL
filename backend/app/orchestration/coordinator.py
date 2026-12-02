@@ -3,10 +3,13 @@
 from __future__ import annotations
 
 import asyncio
+from html.parser import HTMLParser
 import logging
 import re
 from collections.abc import Awaitable, Callable
 from typing import Any
+
+import httpx
 
 from app.adapters.research_engine import (
     EmptySelectionError,
@@ -51,6 +54,7 @@ from app.orchestration.lifecycle import (
     JobWorkflowStateMachine,
 )
 from app.orchestration.logbook import WorkflowLogbook
+from app.providers.gemini import GeminiClient
 from app.storage.session_store import SessionStore
 
 logger = logging.getLogger(__name__)
@@ -74,6 +78,148 @@ def _sanitize_error_message(message: str) -> str:
     cleaned = _AUTH_HEADER_RE.sub(r"\1[REDACTED]", cleaned)
     cleaned = _API_KEY_RE.sub(r"\1[REDACTED]", cleaned)
     return cleaned.strip()
+
+
+_SKIP_HTML_TAGS = frozenset({"script", "style", "noscript", "svg", "head", "nav", "footer"})
+_BLOCK_HTML_TAGS = frozenset({"p", "li", "blockquote", "h1", "h2", "h3", "h4", "h5", "h6", "article", "section", "div", "tr"})
+_STOP_WORDS = frozenset(
+    {
+        "a", "an", "the", "and", "or", "but", "in", "on", "at", "to", "for", "of",
+        "with", "by", "from", "as", "is", "are", "was", "were", "be", "been",
+        "that", "this", "these", "those", "it", "its", "about", "into", "over",
+        "highlight", "paragraph", "section", "part", "quote", "save", "find",
+        "mentioning", "mentions", "talking", "talks", "discussing", "says", "me",
+        "please", "can", "you",
+    }
+)
+_WORD_ORDINALS: dict[str, int] = {
+    "first": 0, "second": 1, "third": 2, "fourth": 3, "fifth": 4,
+    "sixth": 5, "seventh": 6, "eighth": 7, "ninth": 8, "tenth": 9,
+}
+_ORDINAL_NUM_RE = re.compile(r"\b(?:paragraph|para|section)\s+(\d+)\b|\b(\d+)(?:st|nd|rd|th)\s+(?:paragraph|para|section)\b", re.IGNORECASE)
+_ORDINAL_WORD_RE = re.compile(r"\b(" + "|".join(_WORD_ORDINALS) + r"|last|final)\s+(?:paragraph|para|section)\b", re.IGNORECASE)
+_TOKEN_RE = re.compile(r"[a-z0-9]{2,}", re.IGNORECASE)
+
+
+class _ParagraphHTMLParser(HTMLParser):
+    def __init__(self) -> None:
+        super().__init__(convert_charrefs=True)
+        self._skip_depth = 0
+        self._buf: list[str] = []
+        self.blocks: list[str] = []
+
+    def handle_starttag(self, tag: str, attrs: list[tuple[str, str | None]]) -> None:
+        t = tag.lower()
+        if t in _SKIP_HTML_TAGS:
+            self._skip_depth += 1
+        elif t in _BLOCK_HTML_TAGS and self._skip_depth == 0:
+            self._flush()
+
+    def handle_endtag(self, tag: str) -> None:
+        t = tag.lower()
+        if t in _SKIP_HTML_TAGS and self._skip_depth > 0:
+            self._skip_depth -= 1
+        elif t in _BLOCK_HTML_TAGS and self._skip_depth == 0:
+            self._flush()
+
+    def handle_data(self, data: str) -> None:
+        if self._skip_depth == 0 and data:
+            self._buf.append(data)
+
+    def _flush(self) -> None:
+        if not self._buf:
+            return
+        text = re.sub(r"\s+", " ", "".join(self._buf)).strip()
+        self._buf.clear()
+        if text:
+            self.blocks.append(text)
+
+
+def _extract_paragraphs(raw: str, content_type: str = "") -> list[str]:
+    """Extract clean, non-empty paragraphs from HTML or plain text."""
+    is_html = "html" in content_type.lower() or bool(re.search(r"<(html|body|p|div|article)\b", raw, re.IGNORECASE))
+    if is_html:
+        parser = _ParagraphHTMLParser()
+        parser.feed(raw)
+        parser.close()
+        parser._flush()
+        raw_blocks = parser.blocks
+    else:
+        raw_blocks = [re.sub(r"\s+", " ", chunk).strip() for chunk in re.split(r"\n\s*\n+", raw)]
+
+    long_blocks: list[str] = []
+    all_blocks: list[str] = []
+    for block in raw_blocks:
+        if not block:
+            continue
+        if all_blocks and all_blocks[-1] == block:
+            continue
+        all_blocks.append(block)
+        if len(block) >= 20 or len(block.split()) >= 4:
+            if not long_blocks or long_blocks[-1] != block:
+                long_blocks.append(block)
+    return long_blocks or all_blocks
+
+
+def _parse_paragraph_ordinal(query: str, total: int) -> int | None:
+    if total <= 0:
+        return None
+    m_num = _ORDINAL_NUM_RE.search(query)
+    if m_num:
+        num = int(m_num.group(1) or m_num.group(2))
+        idx = num - 1
+        return idx if 0 <= idx < total else None
+    m_word = _ORDINAL_WORD_RE.search(query)
+    if m_word:
+        word = m_word.group(1).lower()
+        if word in ("last", "final"):
+            return total - 1
+        idx = _WORD_ORDINALS.get(word, -1)
+        return idx if 0 <= idx < total else None
+    return None
+
+
+def _score_paragraphs(paragraphs: list[str], match_query: str) -> list[tuple[int, float]]:
+    """Score paragraphs against match_query using exact phrase and token overlap."""
+    all_tokens = [t.lower() for t in _TOKEN_RE.findall(match_query)]
+    query_tokens = [t for t in all_tokens if t not in _STOP_WORDS] or all_tokens
+    if not query_tokens:
+        return []
+
+    phrase = " ".join(query_tokens)
+    scored: list[tuple[int, float]] = []
+    for idx, para in enumerate(paragraphs):
+        p_lower = para.lower()
+        p_tokens = set(_TOKEN_RE.findall(p_lower))
+        score = 0.0
+        if len(phrase) >= 4 and phrase in p_lower:
+            score += 50.0
+        for qt in query_tokens:
+            if qt in p_tokens:
+                score += 2.0 + min(len(qt), 8) * 0.25
+            elif len(qt) >= 4 and any(
+                pt.startswith(qt[:4]) or qt.startswith(pt[:4])
+                for pt in p_tokens
+                if len(pt) >= 4
+            ):
+                score += 1.0
+        scored.append((idx, score))
+    return scored
+
+
+def _match_paragraph(paragraphs: list[str], match_query: str) -> str | None:
+    """Match a paragraph by ordinal reference or keyword/token overlap."""
+    if not paragraphs:
+        return None
+    ord_idx = _parse_paragraph_ordinal(match_query, len(paragraphs))
+    if ord_idx is not None:
+        return paragraphs[ord_idx]
+
+    scored = _score_paragraphs(paragraphs, match_query)
+    if not scored:
+        return None
+    best_idx, best_score = max(scored, key=lambda item: item[1])
+    return paragraphs[best_idx] if best_score > 0.0 else None
 
 
 class ResearchCoordinator:
@@ -455,14 +601,274 @@ class ResearchCoordinator:
                     metadata=summary,
                 )
 
+    async def _save_highlight_item(
+        self,
+        job: JobRecord,
+        *,
+        source_id: str,
+        source_title: str,
+        source_url: str,
+        source_domain: str | None,
+        passage: str,
+        start_offset: int | None = None,
+        end_offset: int | None = None,
+        heading_path: list[str] | None = None,
+    ) -> None:
+        now = utc_now_iso()
+        hl = HighlightItem(
+            id=f"hl-{len(job.highlights) + 1}",
+            requestId=job.request_id,
+            sourceId=source_id,
+            sourceTitle=source_title,
+            sourceUrl=source_url,
+            passage=passage,
+            capturedAt=now,
+            start_offset=start_offset,
+            end_offset=end_offset,
+            heading_path=heading_path,
+        )
+        job.highlights.append(hl)
+
+        citation = CitationItem(
+            id=f"cit-{len(job.citations) + 1}",
+            sourceId=source_id,
+            title=source_title,
+            url=source_url,
+            domain=source_domain,
+            quote=passage,
+        )
+        job.citations.append(citation)
+        job.updated_at = now
+        self._persist(job)
+
+        await self.broadcast(make_highlight_saved(job.request_id, hl, timestamp=now))
+        if job.cancel_event.is_set() and job.state not in ("completed", "failed", "cancelled"):
+            await self._handle_cancelled(job, reason="Stopped by user")
+
+    async def _fetch_source_paragraphs(self, job: JobRecord, src: SourceItem) -> list[str]:
+        cached = job.paragraph_cache.get(src.id)
+        if cached is not None:
+            return cached
+        try:
+            async with httpx.AsyncClient(
+                timeout=10.0,
+                follow_redirects=True,
+                headers={"User-Agent": "DICE/1.0 (+https://dice.local)"},
+            ) as client:
+                resp = await client.get(src.url)
+                resp.raise_for_status()
+        except Exception as exc:
+            logger.warning(
+                "Failed to fetch source URL for paragraph highlight",
+                extra={"request_id": job.request_id, "source_id": src.id, "error": str(exc)},
+            )
+            return []
+        paragraphs = _extract_paragraphs(resp.text, resp.headers.get("content-type", ""))
+        job.paragraph_cache[src.id] = paragraphs
+        return paragraphs
+
+    async def _select_paragraph_with_gemini(
+        self,
+        paragraphs: list[str],
+        candidate_indices: list[int],
+        match_query: str,
+        *,
+        cancel_event: asyncio.Event | None = None,
+    ) -> int | None:
+        """Use Gemini to disambiguate or semantically match a paragraph index."""
+        api_key = (self.settings.gemini_api_key or "").strip()
+        if not api_key or not candidate_indices:
+            return None
+
+        numbered = "\n".join(
+            f"[{idx}] {paragraphs[idx][:500]}" for idx in candidate_indices
+        )
+        system_prompt = (
+            "Select the single paragraph index that best matches the user's highlight request. "
+            'Return ONLY valid JSON: {"index": <int or null>}. '
+            "Return null if none of the paragraphs match the request."
+        )
+        user_prompt = f"User request: {match_query}\n\nParagraphs:\n{numbered}"
+        client = GeminiClient(self.settings)
+        try:
+            result = await client.chat_json(
+                system_prompt=system_prompt,
+                user_prompt=user_prompt,
+                cancel_event=cancel_event,
+            )
+            chosen = result.get("index")
+            if isinstance(chosen, int) and chosen in candidate_indices:
+                return chosen
+        except asyncio.CancelledError:
+            raise
+        except Exception as exc:
+            logger.warning(
+                "Gemini paragraph disambiguation failed; falling back to keyword match",
+                extra={"error": str(exc)},
+            )
+        finally:
+            await client.close()
+        return None
+
+    async def _resolve_matched_paragraph(
+        self,
+        paragraphs: list[str],
+        match_query: str,
+        *,
+        cancel_event: asyncio.Event | None = None,
+    ) -> str | None:
+        """Resolve a paragraph via ordinal reference, keyword scoring, and optional Gemini selection."""
+        if not paragraphs:
+            return None
+        ord_idx = _parse_paragraph_ordinal(match_query, len(paragraphs))
+        if ord_idx is not None:
+            return paragraphs[ord_idx]
+
+        scored = _score_paragraphs(paragraphs, match_query)
+        if not scored:
+            return None
+
+        ranked = sorted(scored, key=lambda item: item[1], reverse=True)
+        best_idx, best_score = ranked[0]
+        api_key = (self.settings.gemini_api_key or "").strip()
+
+        if best_score > 0.0:
+            close_indices = [
+                idx for idx, score in ranked if score > 0.0 and score >= best_score * 0.75
+            ]
+            if len(close_indices) > 1 and api_key:
+                chosen = await self._select_paragraph_with_gemini(
+                    paragraphs,
+                    close_indices[:8],
+                    match_query,
+                    cancel_event=cancel_event,
+                )
+                if chosen is not None:
+                    return paragraphs[chosen]
+            return paragraphs[best_idx]
+
+        if api_key:
+            chosen = await self._select_paragraph_with_gemini(
+                paragraphs,
+                list(range(min(len(paragraphs), 20))),
+                match_query,
+                cancel_event=cancel_event,
+            )
+            if chosen is not None:
+                return paragraphs[chosen]
+        return None
+
     async def handle_save_highlight(
         self,
         job: JobRecord,
         *,
         source_id: str | None = None,
+        text: str | None = None,
+        title: str | None = None,
+        url: str | None = None,
+        match_query: str | None = None,
     ) -> dict[str, Any] | None:
-        """Capture the active browser selection verbatim as a HighlightItem."""
+        """Capture the active browser selection, match a paragraph by query, or save explicit text."""
         async with job.command_lock:
+            cleaned_text = text.strip() if text is not None else ""
+            if cleaned_text:
+                if job.state not in ("awaiting_review", "reviewing"):
+                    return make_error(
+                        code="INVALID_STATE",
+                        message="Cannot save highlight outside an active review session.",
+                        request_id=job.request_id,
+                        command="save_highlight",
+                    )
+                target_src: SourceItem | None = None
+                if source_id is not None:
+                    found_by_id = self._find_source(job, source_id)
+                    if found_by_id is not None:
+                        target_src = found_by_id[1]
+                elif job.active_source_id is not None:
+                    found_active = self._find_source(job, job.active_source_id)
+                    if found_active is not None:
+                        target_src = found_active[1]
+                elif job.sources:
+                    target_src = job.sources[0]
+
+                resolved_id = target_src.id if target_src is not None else (source_id or "clipboard")
+                resolved_title = (
+                    (title.strip() if title and title.strip() else None)
+                    or (target_src.title if target_src is not None else "Clipboard")
+                )
+                resolved_url = (
+                    (url.strip() if url and url.strip() else None)
+                    or (target_src.url if target_src is not None else "clipboard://manual")
+                )
+                resolved_domain = target_src.domain if target_src is not None else "clipboard"
+                await self._save_highlight_item(
+                    job,
+                    source_id=resolved_id,
+                    source_title=resolved_title,
+                    source_url=resolved_url,
+                    source_domain=resolved_domain,
+                    passage=cleaned_text,
+                )
+                return None
+
+            cleaned_match = match_query.strip() if match_query is not None else ""
+            if cleaned_match:
+                if job.state not in ("awaiting_review", "reviewing"):
+                    return make_error(
+                        code="INVALID_STATE",
+                        message="Cannot match highlight outside an active review session.",
+                        request_id=job.request_id,
+                        command="save_highlight",
+                    )
+                match_src: SourceItem | None = None
+                if source_id is not None:
+                    found_m = self._find_source(job, source_id)
+                    if found_m is None:
+                        return make_error(
+                            code="INVALID_SOURCE",
+                            message=f"Source '{source_id}' not found in session.",
+                            request_id=job.request_id,
+                            command="save_highlight",
+                        )
+                    match_src = found_m[1]
+                elif job.active_source_id is not None:
+                    found_active_m = self._find_source(job, job.active_source_id)
+                    if found_active_m is not None:
+                        match_src = found_active_m[1]
+                elif job.sources:
+                    match_src = job.sources[0]
+
+                if match_src is None:
+                    return make_error(
+                        code="HIGHLIGHT_MATCH_NOT_FOUND",
+                        message="No source available to match paragraph from.",
+                        request_id=job.request_id,
+                        command="save_highlight",
+                    )
+
+                paragraphs = await self._fetch_source_paragraphs(job, match_src)
+                matched = await self._resolve_matched_paragraph(
+                    paragraphs,
+                    cleaned_match,
+                    cancel_event=job.cancel_event,
+                )
+                if matched is None:
+                    return make_error(
+                        code="HIGHLIGHT_MATCH_NOT_FOUND",
+                        message=f"Could not find a paragraph matching '{cleaned_match}'.",
+                        request_id=job.request_id,
+                        command="save_highlight",
+                    )
+                await self._save_highlight_item(
+                    job,
+                    source_id=match_src.id,
+                    source_title=match_src.title,
+                    source_url=match_src.url,
+                    source_domain=match_src.domain,
+                    passage=matched,
+                )
+                return None
+
             if job.state != "reviewing" or job.active_source_id is None:
                 return make_error(
                     code="INVALID_STATE",
@@ -518,36 +924,17 @@ class ResearchCoordinator:
                     command="save_highlight",
                 )
 
-            now = utc_now_iso()
-            hl = HighlightItem(
-                id=f"hl-{len(job.highlights) + 1}",
-                requestId=job.request_id,
-                sourceId=active_src.id,
-                sourceTitle=active_src.title,
-                sourceUrl=active_src.url,
+            await self._save_highlight_item(
+                job,
+                source_id=active_src.id,
+                source_title=active_src.title,
+                source_url=active_src.url,
+                source_domain=active_src.domain,
                 passage=captured.passage,
-                capturedAt=now,
                 start_offset=captured.start_offset,
                 end_offset=captured.end_offset,
                 heading_path=captured.heading_path,
             )
-            job.highlights.append(hl)
-
-            citation = CitationItem(
-                id=f"cit-{len(job.citations) + 1}",
-                sourceId=active_src.id,
-                title=active_src.title,
-                url=active_src.url,
-                domain=active_src.domain,
-                quote=captured.passage,
-            )
-            job.citations.append(citation)
-            job.updated_at = now
-            self._persist(job)
-
-            await self.broadcast(make_highlight_saved(job.request_id, hl, timestamp=now))
-            if job.cancel_event.is_set() and job.state not in ("completed", "failed", "cancelled"):
-                await self._handle_cancelled(job, reason="Stopped by user")
             return None
 
     async def handle_add_note(
@@ -668,16 +1055,91 @@ class ResearchCoordinator:
         *,
         command: str,
         source_id: str | None,
+        target_source_id: str | None = None,
         invalid_state_message: str,
         mark_status: str,
     ) -> dict[str, Any] | None:
-        """Shared handler for next_source and skip_source, including recovered awaiting_review jobs."""
+        """Shared handler for next_source and skip_source, including recovered awaiting_review and targetSourceId."""
         async with job.command_lock:
             is_recovered_awaiting_review = (
                 job.state == "awaiting_review"
                 and job.active_source_id is None
                 and (job.task is None or job.task.done())
             )
+
+            if target_source_id is not None:
+                target_found = self._find_source(job, target_source_id)
+                if target_found is None:
+                    return make_error(
+                        code="INVALID_SOURCE",
+                        message=f"Target source '{target_source_id}' not found in session.",
+                        request_id=job.request_id,
+                        command=command,
+                    )
+                target_idx, target_src = target_found
+
+                if command == "skip_source" and target_src.id != job.active_source_id:
+                    if job.state not in ("awaiting_review", "reviewing"):
+                        return make_error(
+                            code="INVALID_STATE",
+                            message=invalid_state_message,
+                            request_id=job.request_id,
+                            command=command,
+                        )
+                    if target_src.status not in ("skipped", "failed"):
+                        target_src.status = "skipped"
+                        job.updated_at = utc_now_iso()
+                        self._persist(job)
+                        await self.broadcast(make_source_skipped(job.request_id, target_src.id))
+                    if job.active_source_id is None and not any(s.status == "queued" for s in job.sources):
+                        await self._advance_or_complete(job)
+                    return None
+
+                if command == "next_source":
+                    if is_recovered_awaiting_review:
+                        err = await self._ensure_browser_session(job, command=command)
+                        if err is not None:
+                            return err
+                        await self._open_source_at(job, target_idx)
+                        if job.cancel_event.is_set() and job.state not in ("completed", "failed", "cancelled"):
+                            await self._handle_cancelled(job, reason="Stopped by user")
+                        return None
+
+                    err = await self._require_active_review_session(
+                        job,
+                        command=command,
+                        invalid_state_message=invalid_state_message,
+                    )
+                    if err is not None:
+                        return err
+
+                    found_cur = self._find_source(job, job.active_source_id)
+                    if found_cur is None:
+                        return make_error(
+                            code="INVALID_SOURCE",
+                            message="Active source not found in session.",
+                            request_id=job.request_id,
+                            command=command,
+                        )
+                    _, cur_src = found_cur
+                    if source_id is not None and source_id != cur_src.id:
+                        return make_error(
+                            code="SOURCE_MISMATCH",
+                            message=f"sourceId '{source_id}' does not match active source '{cur_src.id}'.",
+                            request_id=job.request_id,
+                            command=command,
+                        )
+                    if cur_src.status == "reviewing" and target_src.id != cur_src.id:
+                        cur_src.status = "reviewed"
+                        job.updated_at = utc_now_iso()
+                        self._persist(job)
+                        await self.broadcast(make_source_reviewed(job.request_id, cur_src.id))
+
+                    await self._open_source_at(job, target_idx)
+                    if job.cancel_event.is_set() and job.state not in ("completed", "failed", "cancelled"):
+                        await self._handle_cancelled(job, reason="Stopped by user")
+                    return None
+
             if is_recovered_awaiting_review:
                 if source_id is not None:
                     return make_error(
@@ -740,12 +1202,14 @@ class ResearchCoordinator:
         job: JobRecord,
         *,
         source_id: str | None = None,
+        target_source_id: str | None = None,
     ) -> dict[str, Any] | None:
         """Mark active source reviewed (unless failed/skipped) and advance or complete."""
         return await self._advance_source_command(
             job,
             command="next_source",
             source_id=source_id,
+            target_source_id=target_source_id,
             invalid_state_message="Cannot advance source outside an active review session.",
             mark_status="reviewed",
         )
@@ -755,12 +1219,14 @@ class ResearchCoordinator:
         job: JobRecord,
         *,
         source_id: str | None = None,
+        target_source_id: str | None = None,
     ) -> dict[str, Any] | None:
         """Mark active source skipped (never overwriting failed) and advance or complete."""
         return await self._advance_source_command(
             job,
             command="skip_source",
             source_id=source_id,
+            target_source_id=target_source_id,
             invalid_state_message="Cannot skip source outside an active review session.",
             mark_status="skipped",
         )

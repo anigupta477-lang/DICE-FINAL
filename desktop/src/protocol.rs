@@ -261,9 +261,13 @@ pub fn parse_event(raw: &str) -> Option<BackendEvent> {
 pub enum Command {
     Submit { query: String },
     SaveHighlight,
+    SaveHighlightText { text: String },
+    SaveHighlightMatch { match_query: String },
     AddNote { text: String },
     NextSource,
+    JumpToSource { target_source_id: String },
     SkipSource,
+    SkipTargetSource { target_source_id: String },
     Stop,
     RequestState,
 }
@@ -275,11 +279,27 @@ pub fn new_id() -> String {
 /// Serializes a command for the active `request_id`.
 pub fn encode_command(cmd: &Command, request_id: &str, active_source: Option<&str>) -> String {
     let (kind, mut payload) = match cmd {
-        Command::Submit { query } => ("submit_research", serde_json::json!({ "query": query, "mode": "text" })),
+        Command::Submit { query } => (
+            "submit_research",
+            serde_json::json!({ "query": query, "mode": "text", "replaceActive": true }),
+        ),
         Command::SaveHighlight => ("save_highlight", serde_json::json!({})),
+        Command::SaveHighlightText { text } => ("save_highlight", serde_json::json!({ "text": text })),
+        Command::SaveHighlightMatch { match_query } => (
+            "save_highlight",
+            serde_json::json!({ "matchQuery": match_query }),
+        ),
         Command::AddNote { text } => ("add_note", serde_json::json!({ "text": text })),
         Command::NextSource => ("next_source", serde_json::json!({})),
+        Command::JumpToSource { target_source_id } => (
+            "next_source",
+            serde_json::json!({ "targetSourceId": target_source_id }),
+        ),
         Command::SkipSource => ("skip_source", serde_json::json!({})),
+        Command::SkipTargetSource { target_source_id } => (
+            "skip_source",
+            serde_json::json!({ "targetSourceId": target_source_id }),
+        ),
         Command::Stop => ("stop_research", serde_json::json!({})),
         Command::RequestState => ("request_state", serde_json::json!({})),
     };
@@ -344,10 +364,17 @@ impl Research {
         };
     }
 
-    /// True when `event` is a non-terminal `research.state` snapshot for an unknown job
-    /// and this client has no live job of its own (no request id, or idle/terminal state).
+    /// True when `event` is a `research.state` snapshot that this client should adopt:
+    /// - On a fresh reopen (`Idle` with no `request_id`), adopt any non-idle snapshot with a
+    ///   non-empty `request_id` or `query` (including `Completed`, `Reviewing`, `AwaitingReview`).
+    /// - Otherwise, adopt an active snapshot for an unknown job when this client has no live job.
     pub fn would_adopt(&self, event: &BackendEvent) -> bool {
         let BackendEvent::State(snap) = event else { return false };
+        if self.state == ResearchState::Idle && self.request_id.is_none() {
+            let has_session = !snap.request_id.is_empty() || !snap.query.is_empty();
+            let non_idle = snap.state.is_some_and(|s| s != ResearchState::Idle);
+            return has_session && non_idle;
+        }
         let free = self.request_id.is_none() || !self.state.is_active();
         free && snap.state.is_some_and(ResearchState::is_active)
             && !snap.request_id.is_empty()
@@ -358,12 +385,22 @@ impl Research {
     /// Everything else keeps the request-id guard.
     pub fn apply_or_adopt(&mut self, event: BackendEvent) -> bool {
         if self.would_adopt(&event) {
-            if let BackendEvent::State(snap) = &event {
+            if let BackendEvent::State(snap) = event {
+                let fallback = snap.state.unwrap_or(ResearchState::Discovering);
+                let req_id = (!snap.request_id.is_empty()).then(|| snap.request_id.clone());
                 *self = Research {
-                    request_id: Some(snap.request_id.clone()),
-                    state: ResearchState::Discovering,
+                    request_id: req_id,
+                    state: fallback,
                     ..Default::default()
                 };
+                let step = snap.step.clone();
+                self.apply_snapshot(snap, fallback);
+                if let Some(s) = step {
+                    if !s.is_empty() {
+                        self.step = s;
+                    }
+                }
+                return true;
             }
         }
         self.apply(event)
@@ -556,9 +593,13 @@ mod tests {
         assert!(!r.apply_or_adopt(state_ev("old", "reviewing")));
         assert_eq!(r.request_id.as_deref(), Some("mine"));
 
+        let mut done = Research::default();
+        done.begin("mine-done".into(), "q".into());
+        done.state = ResearchState::Completed;
+        assert!(!done.apply_or_adopt(state_ev("old", "completed")));
+        assert_eq!(done.request_id.as_deref(), Some("mine-done"));
+
         let mut free = Research::default();
-        assert!(!free.apply_or_adopt(state_ev("old", "completed")));
-        assert!(free.request_id.is_none());
         assert!(!free.apply_or_adopt(state_ev("", "idle")));
         assert!(free.request_id.is_none());
         // Non-state events for foreign ids still ignored.
@@ -680,5 +721,89 @@ mod tests {
         r.apply(ev(r#"{"type":"error","payload":{"requestId":"r1","message":"err3"}}"#));
         r.apply(ev(r#"{"type":"source.reviewed","payload":{"requestId":"r1","sourceId":"b"}}"#));
         assert_eq!(r.error, None);
+    }
+
+    #[test]
+    fn submit_encodes_replace_active_and_reopen_adopts_persisted_snapshot() {
+        let submit_raw = encode_command(&Command::Submit { query: "new topic".into() }, "r2", None);
+        let submit_json: Value = serde_json::from_str(&submit_raw).unwrap();
+        assert_eq!(submit_json["type"], "submit_research");
+        assert_eq!(submit_json["payload"]["query"], "new topic");
+        assert_eq!(submit_json["payload"]["replaceActive"], true);
+
+        let mut fresh = Research::default();
+        let completed_snap = ev(r#"{"type":"research.state","payload":{
+            "requestId":"r-prev",
+            "state":"completed",
+            "step":"Completed",
+            "query":"solid state batteries",
+            "sources":[{"id":"s1","url":"https://a","title":"A","order":0,"status":"reviewed"}],
+            "highlights":[{"id":"h1","sourceId":"s1","passage":"key quote"}],
+            "notes":[],
+            "citations":[]
+        }}"#);
+        assert!(fresh.would_adopt(&completed_snap));
+        assert!(fresh.apply_or_adopt(completed_snap));
+        assert_eq!(fresh.request_id.as_deref(), Some("r-prev"));
+        assert_eq!(fresh.state, ResearchState::Completed);
+        assert_eq!(fresh.query, "solid state batteries");
+        assert_eq!(fresh.step, "Completed");
+        assert_eq!(fresh.sources.len(), 1);
+        assert_eq!(fresh.highlights.len(), 1);
+
+        let mut fresh_reviewing = Research::default();
+        let reviewing_snap = ev(r#"{"type":"research.state","payload":{
+            "requestId":"r-active",
+            "state":"reviewing",
+            "query":"quantum error correction",
+            "activeSourceId":"s1",
+            "sources":[{"id":"s1","url":"https://b","title":"B","order":0,"status":"reviewing"}]
+        }}"#);
+        assert!(fresh_reviewing.would_adopt(&reviewing_snap));
+        assert!(fresh_reviewing.apply_or_adopt(reviewing_snap));
+        assert_eq!(fresh_reviewing.state, ResearchState::Reviewing);
+        assert_eq!(fresh_reviewing.active_source_id.as_deref(), Some("s1"));
+
+        let hl_raw = encode_command(
+            &Command::SaveHighlightText { text: "quoted text".into() },
+            "r-active",
+            Some("s1"),
+        );
+        let hl_json: Value = serde_json::from_str(&hl_raw).unwrap();
+        assert_eq!(hl_json["type"], "save_highlight");
+        assert_eq!(hl_json["payload"]["text"], "quoted text");
+        assert_eq!(hl_json["payload"]["requestId"], "r-active");
+        assert_eq!(hl_json["payload"]["sourceId"], "s1");
+
+        let hm_raw = encode_command(
+            &Command::SaveHighlightMatch { match_query: "pricing tiers".into() },
+            "r-active",
+            Some("s1"),
+        );
+        let hm_json: Value = serde_json::from_str(&hm_raw).unwrap();
+        assert_eq!(hm_json["type"], "save_highlight");
+        assert_eq!(hm_json["payload"]["matchQuery"], "pricing tiers");
+        assert_eq!(hm_json["payload"]["requestId"], "r-active");
+        assert_eq!(hm_json["payload"]["sourceId"], "s1");
+
+        let jump_raw = encode_command(
+            &Command::JumpToSource { target_source_id: "s3".into() },
+            "r-active",
+            Some("s1"),
+        );
+        let jump_json: Value = serde_json::from_str(&jump_raw).unwrap();
+        assert_eq!(jump_json["type"], "next_source");
+        assert_eq!(jump_json["payload"]["targetSourceId"], "s3");
+        assert_eq!(jump_json["payload"]["requestId"], "r-active");
+
+        let skip_t_raw = encode_command(
+            &Command::SkipTargetSource { target_source_id: "s2".into() },
+            "r-active",
+            Some("s1"),
+        );
+        let skip_t_json: Value = serde_json::from_str(&skip_t_raw).unwrap();
+        assert_eq!(skip_t_json["type"], "skip_source");
+        assert_eq!(skip_t_json["payload"]["targetSourceId"], "s2");
+        assert_eq!(skip_t_json["payload"]["requestId"], "r-active");
     }
 }

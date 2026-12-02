@@ -629,3 +629,294 @@ async def test_recovered_reviewing_job_local_browser_mode_recreates_session(tmp_
     assert job.active_source_id == "s2"
     assert job.sources[0].status == "reviewed"
     assert job.sources[1].status == "reviewing"
+
+
+async def test_save_highlight_with_explicit_text_skips_browser_capture(tmp_path: Path) -> None:
+    store = SessionStore(tmp_path / "s")
+    saved = JobRecord(
+        request_id="r-manual-hl",
+        query="q",
+        user_id="local",
+        state="awaiting_review",
+        active_source_id=None,
+        sources=[
+            SourceItem(id="s1", url="https://e1.org", title="S1", domain="e1.org", order=1, status="queued"),
+        ],
+    )
+    store.save_job(saved, user_id="local")
+
+    cfg = Settings(_env_file=None, dice_sessions_dir=str(tmp_path / "s"), dice_browser_mode="local")
+    events: list[dict[str, Any]] = []
+
+    async def broadcast(ev: dict[str, Any]) -> None:
+        events.append(ev)
+
+    # _Browser.capture_selection raises AssertionError if called
+    coord = ResearchCoordinator(
+        settings=cfg,
+        research_engine=_Engine(),  # type: ignore[arg-type]
+        gatekeeper_agent=GatekeeperAgent(cfg, None),
+        broadcast=broadcast,
+        session_store=store,
+    )
+    jm = JobManager(session_store=store)
+    jm.set_coordinator(coord)
+    recovered = await jm.recover_active_jobs()
+    assert len(recovered) == 1
+    job = recovered[0]
+
+    # Save clipboard/manual highlight text in awaiting_review without browser session
+    err = await jm.save_highlight("r-manual-hl", text="  Pasted verbatim evidence.  ")
+    assert err is None
+    assert job.browser_session is None
+    assert len(job.highlights) == 1
+    assert job.highlights[0].passage == "Pasted verbatim evidence."
+    assert job.highlights[0].sourceId == "s1"
+    assert job.highlights[0].sourceTitle == "S1"
+    assert any(e["type"] == "highlight.saved" for e in events)
+
+    # Also works when no sources exist at all (falls back to Clipboard / clipboard)
+    job.sources.clear()
+    err2 = await jm.save_highlight("r-manual-hl", text="Standalone clipboard note")
+    assert err2 is None
+    assert job.highlights[1].sourceId == "clipboard"
+    assert job.highlights[1].sourceTitle == "Clipboard"
+
+    reloaded = store.load_job("r-manual-hl", user_id="local")
+    assert reloaded is not None
+    assert len(reloaded.highlights) == 2
+
+
+async def test_save_highlight_match_query_keyword_and_ordinal(tmp_path: Path) -> None:
+    import httpx
+    import respx
+
+    store = SessionStore(tmp_path / "s")
+    store.save_job(
+        JobRecord(
+            request_id="r-match",
+            query="q",
+            user_id="local",
+            state="reviewing",
+            active_source_id="s1",
+            sources=[
+                SourceItem(
+                    id="s1",
+                    url="https://e1.org/article",
+                    title="Article 1",
+                    domain="e1.org",
+                    order=1,
+                    status="reviewing",
+                ),
+            ],
+        ),
+        user_id="local",
+    )
+
+    html_body = """
+    <html><body>
+      <p>Introduction to the cloud platform and its developer SDK.</p>
+      <p>Enterprise pricing tiers start at 49 dollars per seat with volume discounts.</p>
+      <p>Battery life on the mobile companion lasts up to eighteen hours.</p>
+    </body></html>
+    """
+
+    cfg = Settings(_env_file=None, dice_sessions_dir=str(tmp_path / "s"), dice_browser_mode="local")
+    events: list[dict[str, Any]] = []
+
+    async def broadcast(ev: dict[str, Any]) -> None:
+        events.append(ev)
+
+    coord = ResearchCoordinator(
+        settings=cfg,
+        research_engine=_Engine(),  # type: ignore[arg-type]
+        gatekeeper_agent=GatekeeperAgent(cfg, None),
+        broadcast=broadcast,
+        session_store=store,
+    )
+    jm = JobManager(session_store=store)
+    jm.set_coordinator(coord)
+    recovered = await jm.recover_active_jobs()
+    job = recovered[0]
+
+    with respx.mock(assert_all_called=True) as mock:
+        route = mock.get("https://e1.org/article").mock(
+            return_value=httpx.Response(200, text=html_body, headers={"content-type": "text/html"})
+        )
+        # Keyword match
+        err = await jm.save_highlight("r-match", match_query="pricing tiers")
+        assert err is None
+        assert len(job.highlights) == 1
+        assert "Enterprise pricing tiers start at 49 dollars" in job.highlights[0].passage
+        assert route.call_count == 1
+
+        # Ordinal match ("second paragraph") uses in-memory paragraph_cache (no extra HTTP fetch)
+        err2 = await jm.save_highlight("r-match", match_query="second paragraph")
+        assert err2 is None
+        assert len(job.highlights) == 2
+        assert "Enterprise pricing tiers" in job.highlights[1].passage
+        assert route.call_count == 1
+
+        # Ordinal match ("last paragraph")
+        err_last = await jm.save_highlight("r-match", match_query="last paragraph")
+        assert err_last is None
+        assert len(job.highlights) == 3
+        assert "Battery life" in job.highlights[2].passage
+        assert route.call_count == 1
+
+        # Unmatched query returns HIGHLIGHT_MATCH_NOT_FOUND
+        err3 = await jm.save_highlight("r-match", match_query="xylophone submarines")
+        assert err3 is not None
+        assert err3["payload"]["code"] == "HIGHLIGHT_MATCH_NOT_FOUND"
+
+
+async def test_save_highlight_match_query_gemini_disambiguation(tmp_path: Path) -> None:
+    import httpx
+    import respx
+
+    store = SessionStore(tmp_path / "s")
+    store.save_job(
+        JobRecord(
+            request_id="r-gem",
+            query="q",
+            user_id="local",
+            state="reviewing",
+            active_source_id="s1",
+            sources=[
+                SourceItem(
+                    id="s1",
+                    url="https://e1.org/pricing",
+                    title="Pricing",
+                    domain="e1.org",
+                    order=1,
+                    status="reviewing",
+                ),
+            ],
+        ),
+        user_id="local",
+    )
+    html_body = """
+    <html><body>
+      <p>Annual enterprise plans include dedicated account engineering and SLA guarantees.</p>
+      <p>Annual enterprise plans also offer billing discounts for multi-year commitments.</p>
+    </body></html>
+    """
+    cfg = Settings(
+        _env_file=None,
+        dice_sessions_dir=str(tmp_path / "s"),
+        dice_browser_mode="local",
+        gemini_api_key="test-gemini-key",
+        gemini_model="gemini-2.5-flash",
+    )
+    events: list[dict[str, Any]] = []
+
+    async def broadcast(ev: dict[str, Any]) -> None:
+        events.append(ev)
+
+    coord = ResearchCoordinator(
+        settings=cfg,
+        research_engine=_Engine(),  # type: ignore[arg-type]
+        gatekeeper_agent=GatekeeperAgent(cfg, None),
+        broadcast=broadcast,
+        session_store=store,
+    )
+    jm = JobManager(session_store=store)
+    jm.set_coordinator(coord)
+    job = (await jm.recover_active_jobs())[0]
+
+    with respx.mock(assert_all_called=True) as mock:
+        mock.get("https://e1.org/pricing").mock(
+            return_value=httpx.Response(200, text=html_body, headers={"content-type": "text/html"})
+        )
+        gem_route = mock.post(
+            "https://generativelanguage.googleapis.com/v1beta/models/gemini-2.5-flash:generateContent"
+        ).mock(
+            return_value=httpx.Response(
+                200,
+                json={"candidates": [{"content": {"parts": [{"text": '{"index": 1}'}]}}]},
+            )
+        )
+        err = await jm.save_highlight("r-gem", match_query="annual enterprise plans")
+        assert err is None
+        assert gem_route.call_count == 1
+        assert len(job.highlights) == 1
+        assert "billing discounts" in job.highlights[0].passage
+
+
+async def test_target_source_id_jump_and_skip(tmp_path: Path) -> None:
+    store = SessionStore(tmp_path / "s")
+    store.save_job(
+        JobRecord(
+            request_id="r-nav",
+            query="q",
+            user_id="local",
+            state="reviewing",
+            active_source_id="s1",
+            sources=[
+                SourceItem(id="s1", url="https://e1.org", title="S1", domain="e1.org", order=1, status="reviewing"),
+                SourceItem(id="s2", url="https://e2.org", title="S2", domain="e2.org", order=2, status="queued"),
+                SourceItem(id="s3", url="https://e3.org", title="S3", domain="e3.org", order=3, status="queued"),
+            ],
+        ),
+        user_id="local",
+    )
+
+    cfg = Settings(_env_file=None, dice_sessions_dir=str(tmp_path / "s"), dice_browser_mode="local")
+    events: list[dict[str, Any]] = []
+
+    async def broadcast(ev: dict[str, Any]) -> None:
+        events.append(ev)
+
+    coord = ResearchCoordinator(
+        settings=cfg,
+        research_engine=_Engine(),  # type: ignore[arg-type]
+        gatekeeper_agent=GatekeeperAgent(cfg, None),
+        broadcast=broadcast,
+        session_store=store,
+    )
+    jm = JobManager(session_store=store)
+    jm.set_coordinator(coord)
+    recovered = await jm.recover_active_jobs()
+    job = recovered[0]
+
+    # Skip queued s2 while keeping s1 active
+    assert await jm.skip_source("r-nav", target_source_id="s2") is None
+    assert job.sources[1].status == "skipped"
+    assert job.active_source_id == "s1"
+    assert job.sources[0].status == "reviewing"
+    assert any(e["type"] == "source.skipped" and e["payload"]["sourceId"] == "s2" for e in events)
+
+    # Jump directly from s1 to s3
+    assert await jm.next_source("r-nav", target_source_id="s3") is None
+    assert job.sources[0].status == "reviewed"
+    assert job.active_source_id == "s3"
+    assert job.sources[2].status == "reviewing"
+
+    # Unknown targetSourceId returns INVALID_SOURCE
+    bad = await jm.next_source("r-nav", target_source_id="s999")
+    assert bad is not None and bad["payload"]["code"] == "INVALID_SOURCE"
+
+    # Jumping to already-active source keeps it reviewing (not marked reviewed)
+    assert await jm.next_source("r-nav", target_source_id="s3") is None
+    assert job.active_source_id == "s3"
+    assert job.sources[2].status == "reviewing"
+
+    # Skipping the active source via targetSourceId runs normal active skip flow
+    assert await jm.skip_source("r-nav", target_source_id="s3") is None
+    assert job.sources[2].status == "skipped"
+    assert job.state == "completed"
+
+
+def test_lifespan_recovers_safely_when_db_startup_fails(tmp_path: Path, monkeypatch: Any) -> None:
+    from fastapi.testclient import TestClient
+    from app.main import create_app
+
+    async def boom(self: JobManager) -> list[JobRecord]:
+        raise RuntimeError("simulated DB cold start failure")
+
+    monkeypatch.setattr(JobManager, "recover_active_jobs", boom)
+    cfg = Settings(_env_file=None, dice_sessions_dir=str(tmp_path / "s"))
+    app = create_app(settings=cfg, research_engine=_Engine())  # type: ignore[arg-type]
+    with TestClient(app) as client:
+        resp = client.get("/health")
+        assert resp.status_code == 200

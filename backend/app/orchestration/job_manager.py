@@ -301,6 +301,7 @@ class JobManager:
         websocket: WebSocket | None = None,
         user_id: str = "local",
         command_id: str | None = None,
+        replace_active: bool = False,
     ) -> tuple[str, dict[str, Any] | None]:
         """Submit a new research job, enforcing per-user single-active-job and idempotency."""
         if not self._claim_command(user_id, command_id):
@@ -325,6 +326,7 @@ class JobManager:
                 websocket=websocket,
                 user_id=user_id,
                 command_id=command_id,
+                replace_active=replace_active,
             )
         finally:
             self._release_command(user_id, command_id)
@@ -338,8 +340,9 @@ class JobManager:
         websocket: WebSocket | None,
         user_id: str,
         command_id: str | None,
+        replace_active: bool = False,
     ) -> tuple[str, dict[str, Any] | None]:
-        await self._reclaim_orphaned_job(user_id, request_id)
+        await self._reclaim_orphaned_job(user_id, request_id, replace_active=replace_active)
 
         async with self._lock:
             active_job = self._active_jobs.get(user_id)
@@ -426,6 +429,13 @@ class JobManager:
 
     async def _force_terminalize(self, job: JobRecord, reason: str) -> None:
         """Cancel a job that has no running task (e.g. recovered queued job): nothing else will."""
+        session = job.browser_session
+        job.browser_session = None
+        if session is not None:
+            try:
+                await session.close()
+            except Exception:
+                logger.exception("Error closing browser session during force-cancel")
         if job.state not in ("completed", "failed", "cancelled"):
             prev = job.state
             job.state = "cancelled"  # type: ignore[assignment]
@@ -457,25 +467,42 @@ class JobManager:
         if job.final_event is not None:
             await self.broadcast(job.final_event, user_id=job.user_id)
 
-    async def _reclaim_orphaned_job(self, user_id: str, new_request_id: str) -> None:
-        """Cancel an active job nobody owns so a fresh submit is not blocked."""
+    async def _reclaim_orphaned_job(
+        self, user_id: str, new_request_id: str, *, replace_active: bool = False
+    ) -> None:
+        """Cancel an active job when orphaned or explicitly replaced so a fresh submit succeeds."""
         job = self._active_jobs.get(user_id)
-        if job is None or job.request_id == new_request_id or not self._is_orphaned(job):
+        if job is None or job.request_id == new_request_id:
             return
-        logger.warning(
-            "Cancelling orphaned active job to accept new submit",
-            extra={"orphan_request_id": job.request_id, "new_request_id": new_request_id},
+        if not replace_active and not self._is_orphaned(job):
+            return
+        reason = (
+            "Replaced by new research query"
+            if replace_active
+            else "Orphaned job replaced by new submit"
+        )
+        logger.info(
+            "Cancelling active job to accept new submit",
+            extra={
+                "active_request_id": job.request_id,
+                "new_request_id": new_request_id,
+                "replace_active": replace_active,
+            },
         )
         job.cancel_event.set()
         if job.task is None or job.task.done():
-            await self._force_terminalize(job, "Orphaned job replaced by new submit")
+            await self._force_terminalize(job, reason)
             return
         if self._coordinator is not None:
             await self._coordinator.handle_stop_research(job)
         try:
             await asyncio.wait_for(job.done_event.wait(), timeout=5.0)
         except asyncio.TimeoutError:
-            logger.warning("Orphaned job did not finish cancelling", extra={"request_id": job.request_id})
+            logger.warning("Active job did not finish cancelling cleanly; cancelling task", extra={"request_id": job.request_id})
+            job.task.cancel()
+            await asyncio.gather(job.task, return_exceptions=True)
+            if not job.done_event.is_set() or job.state not in ("completed", "failed", "cancelled"):
+                await self._force_terminalize(job, reason)
 
     async def _run_job(self, job: JobRecord) -> None:
         assert self._coordinator is not None, "ResearchCoordinator must be set on JobManager"
@@ -552,16 +579,29 @@ class JobManager:
         request_id: str,
         *,
         source_id: str | None = None,
+        text: str | None = None,
+        title: str | None = None,
+        url: str | None = None,
+        match_query: str | None = None,
         user_id: str = "local",
         command_id: str | None = None,
     ) -> dict[str, Any] | None:
         assert self._coordinator is not None
+        kwargs: dict[str, Any] = {"source_id": source_id}
+        if text is not None:
+            kwargs["text"] = text
+        if title is not None:
+            kwargs["title"] = title
+        if url is not None:
+            kwargs["url"] = url
+        if match_query is not None:
+            kwargs["match_query"] = match_query
         return await self._run_job_command(
             "save_highlight",
             request_id,
             user_id,
             command_id,
-            lambda job: self._coordinator.handle_save_highlight(job, source_id=source_id),  # type: ignore[union-attr]
+            lambda job: self._coordinator.handle_save_highlight(job, **kwargs),  # type: ignore[union-attr]
         )
 
     async def add_note(
@@ -592,14 +632,18 @@ class JobManager:
         user_id: str = "local",
         command_id: str | None = None,
         source_id: str | None = None,
+        target_source_id: str | None = None,
     ) -> dict[str, Any] | None:
         assert self._coordinator is not None
+        kwargs: dict[str, Any] = {"source_id": source_id}
+        if target_source_id is not None:
+            kwargs["target_source_id"] = target_source_id
         return await self._run_job_command(
             "next_source",
             request_id,
             user_id,
             command_id,
-            lambda job: self._coordinator.handle_next_source(job, source_id=source_id),  # type: ignore[union-attr]
+            lambda job: self._coordinator.handle_next_source(job, **kwargs),  # type: ignore[union-attr]
         )
 
     async def skip_source(
@@ -609,14 +653,18 @@ class JobManager:
         user_id: str = "local",
         command_id: str | None = None,
         source_id: str | None = None,
+        target_source_id: str | None = None,
     ) -> dict[str, Any] | None:
         assert self._coordinator is not None
+        kwargs: dict[str, Any] = {"source_id": source_id}
+        if target_source_id is not None:
+            kwargs["target_source_id"] = target_source_id
         return await self._run_job_command(
             "skip_source",
             request_id,
             user_id,
             command_id,
-            lambda job: self._coordinator.handle_skip_source(job, source_id=source_id),  # type: ignore[union-attr]
+            lambda job: self._coordinator.handle_skip_source(job, **kwargs),  # type: ignore[union-attr]
         )
 
     async def stop_job(
@@ -632,15 +680,34 @@ class JobManager:
         try:
             async with self._lock:
                 job = self._active_jobs.get(user_id)
-                if job is None or job.request_id != request_id:
+                if job is None or (request_id and job.request_id != request_id):
                     return False
-                logger.info("Stopping active job", extra={"request_id": request_id})
+                logger.info("Stopping active job", extra={"request_id": job.request_id})
                 job.cancel_event.set()
 
-            if self._coordinator is not None:
-                await self._coordinator.handle_stop_research(job)
+            if job.task is None or job.task.done():
+                await self._force_terminalize(job, reason="Stopped by user")
+            else:
+                if self._coordinator is not None:
+                    await self._coordinator.handle_stop_research(job)
+                if job.state == "discovering" and not job.done_event.is_set():
+                    try:
+                        await asyncio.wait_for(job.done_event.wait(), timeout=1.5)
+                    except asyncio.TimeoutError:
+                        logger.warning(
+                            "Discovering job did not stop within timeout; cancelling task",
+                            extra={"request_id": job.request_id},
+                        )
+                        job.task.cancel()
+                        await asyncio.gather(job.task, return_exceptions=True)
+                        if not job.done_event.is_set() or job.state not in (
+                            "completed",
+                            "failed",
+                            "cancelled",
+                        ):
+                            await self._force_terminalize(job, reason="Stopped by user")
             self._record_command(
-                user_id, command_id, request_id=request_id, command_type="stop_research"
+                user_id, command_id, request_id=job.request_id, command_type="stop_research"
             )
             return True
         finally:
@@ -693,6 +760,20 @@ class JobManager:
         if user_hist:
             last_job = next(reversed(user_hist.values()))
             return build_research_state_event(last_job)
+        if self._session_store is not None:
+            try:
+                summaries = self._session_store.list_sessions(limit=1, user_id=user_id)
+                if summaries:
+                    latest_id = summaries[0].get("id") or summaries[0].get("requestId")
+                    if isinstance(latest_id, str) and latest_id:
+                        loaded = self._session_store.load_job(latest_id, user_id=user_id)
+                        if loaded is not None:
+                            return build_research_state_event(loaded)
+            except Exception:
+                logger.exception(
+                    "Failed to load latest persisted session for state snapshot",
+                    extra={"user_id": user_id},
+                )
         return make_research_state(
             request_id="",
             state="idle",

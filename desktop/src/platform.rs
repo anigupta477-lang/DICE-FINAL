@@ -12,7 +12,7 @@ pub struct WorkArea {
 
 pub const ORB_SIZE: f32 = 96.0;
 pub const ORB_MARGIN: f32 = 24.0;
-pub const PANEL_WIDTH: f32 = 344.0;
+pub const PANEL_WIDTH: f32 = 380.0;
 pub const PANEL_GAP: f32 = 12.0;
 
 /// Bottom-right corner of the work area, inset by `ORB_MARGIN`.
