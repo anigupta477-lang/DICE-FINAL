@@ -72,7 +72,7 @@ pytest -v
 
 | Layer | Technologies |
 | --- | --- |
-| **Languages** | Python (105 files), Rust (17 files), YAML (6 files), SQL (1 file) |
+| **Languages** | Python (105 files), Rust (18 files), YAML (6 files), SQL (1 file) |
 | **Frameworks** | FastAPI, Pydantic, Starlette, Uvicorn |
 | **Libraries** | pytest |
 | **Tooling & CI** | GitHub Actions, pre-commit, Git Hooks |
@@ -177,10 +177,8 @@ DICE-FINAL/
 
 Recent changes classified with wHACKiest commit prefixes:
 
-- **`whack`**: add real-time application observability dashboard; implement free-tier Render, Supabase, and Playwright sidecar deployment architecture
 - **`scribble`**: update personalized README [skip ci]; update personalized README [skip ci]; update personalized README [skip ci]
-- **`unbreak`**: resolve merge conflicts with origin/main in voice recorder and orb hook
-- **`checkpoint`**: align Gemini provider test model with gemini-3.8-flash
+- **`whack`**: add real-time application observability dashboard; implement free-tier Render, Supabase, and Playwright sidecar deployment architecture
 <!-- whackiest:section:recent-activity:end -->
 
 ## Development
