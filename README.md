@@ -72,7 +72,7 @@ pytest -v
 
 | Layer | Technologies |
 | --- | --- |
-| **Languages** | Python (105 files), Rust (18 files), YAML (6 files), SQL (1 file) |
+| **Languages** | Python (105 files), Rust (18 files), YAML (7 files), SQL (1 file) |
 | **Frameworks** | FastAPI, Pydantic, Starlette, Uvicorn |
 | **Libraries** | pytest |
 | **Tooling & CI** | GitHub Actions, pre-commit, Git Hooks |
@@ -118,7 +118,7 @@ pytest -v
 - `action.yml` — wHACKiest Personalized README Generator (inputs: repo-path, readme-path, problem-statement-file, problem-statement, use-llm, commit-changes)
 - `.github/workflows/ci.yml` — CI
 - `.github/workflows/deploy-render.yml` — Deploy to Render
-- `.github/workflows/whackiest-readme.yml` — wHACKiest Personalized README
+- `.github/workflows/release-desktop.yml` — Build Desktop Packages
 <!-- whackiest:section:cli-integrations:end -->
 
 <!-- whackiest:section:project-structure:start -->
@@ -169,7 +169,7 @@ DICE-FINAL/
 └── ...
 ```
 
-**Key files:** `pyproject.toml`, `action.yml`, `.pre-commit-hooks.yaml`, `.github/workflows/ci.yml`, `.github/workflows/deploy-render.yml`, `.github/workflows/whackiest-readme.yml`, `hooks/commit-msg`, `hooks/pre-commit`, `hooks/prepare-commit-msg`, `backend/app/tests/test_models_and_events.py`
+**Key files:** `pyproject.toml`, `action.yml`, `.pre-commit-hooks.yaml`, `.github/workflows/ci.yml`, `.github/workflows/deploy-render.yml`, `.github/workflows/release-desktop.yml`, `.github/workflows/whackiest-readme.yml`, `hooks/commit-msg`, `hooks/pre-commit`, `hooks/prepare-commit-msg`
 <!-- whackiest:section:project-structure:end -->
 
 <!-- whackiest:section:recent-activity:start -->
@@ -177,8 +177,8 @@ DICE-FINAL/
 
 Recent changes classified with wHACKiest commit prefixes:
 
-- **`whack`**: auto-open observability dashboard when desktop orb starts; add real-time application observability dashboard
 - **`scribble`**: update personalized README [skip ci]; update personalized README [skip ci]; update personalized README [skip ci]
+- **`whack`**: auto-open observability dashboard when desktop orb starts; add real-time application observability dashboard
 <!-- whackiest:section:recent-activity:end -->
 
 ## Development
