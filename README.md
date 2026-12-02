@@ -72,7 +72,7 @@ pytest -v
 
 | Layer | Technologies |
 | --- | --- |
-| **Languages** | Python (97 files), Rust (17 files), YAML (6 files), SQL (1 file) |
+| **Languages** | Python (100 files), Rust (17 files), YAML (6 files), SQL (1 file) |
 | **Frameworks** | FastAPI, Pydantic, Starlette, Uvicorn |
 | **Libraries** | pytest |
 | **Tooling & CI** | GitHub Actions, pre-commit, Git Hooks |
