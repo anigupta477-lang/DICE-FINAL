@@ -178,7 +178,7 @@ DICE-FINAL/
 Recent changes classified with wHACKiest commit prefixes:
 
 - **`scribble`**: update personalized README [skip ci]; update personalized README [skip ci]; update personalized README [skip ci]
-- **`whack`**: add real-time application observability dashboard; implement free-tier Render, Supabase, and Playwright sidecar deployment architecture
+- **`whack`**: add real-time application observability dashboard
 <!-- whackiest:section:recent-activity:end -->
 
 ## Development
