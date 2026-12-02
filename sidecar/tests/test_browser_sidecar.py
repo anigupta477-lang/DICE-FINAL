@@ -236,3 +236,49 @@ def test_lifespan_closes_open_session(monkeypatch: pytest.MonkeyPatch) -> None:
         assert resp.status_code == 200
 
     mock_session.close.assert_awaited_once()
+
+
+def _open_app(monkeypatch: pytest.MonkeyPatch):
+    monkeypatch.delenv("DICE_SIDECAR_TOKEN", raising=False)
+    monkeypatch.setattr(browser_sidecar, "validate_url", lambda url, allow_private=False: (True, None))
+    return browser_sidecar.create_app()
+
+
+def test_open_enter_failure_closes_local_session(monkeypatch: pytest.MonkeyPatch) -> None:
+    bad = MagicMock()
+    bad.__aenter__ = AsyncMock(side_effect=RuntimeError("launch boom"))
+    bad.close = AsyncMock()
+    monkeypatch.setattr(browser_sidecar, "ResearchBrowserSession", lambda config: bad)
+    with TestClient(_open_app(monkeypatch)) as c:
+        resp = c.post("/browser/open", json={"url": "https://example.com/a"})
+        assert resp.json()["code"] == "NAV_FAILED"
+        assert c.get("/health").json()["browserActive"] is False
+    bad.close.assert_awaited()
+
+
+def test_open_unexpected_error_keeps_preexisting_session(monkeypatch: pytest.MonkeyPatch) -> None:
+    sess = MagicMock()
+    sess.__aenter__ = AsyncMock(return_value=sess)
+    sess.close = AsyncMock()
+    ok = OpenedPage(
+        requested_url="https://example.com/a", final_url="https://example.com/a", title="t", status_code=200
+    )
+    sess.open_source = AsyncMock(side_effect=[ok, RuntimeError("unexpected")])
+    monkeypatch.setattr(browser_sidecar, "ResearchBrowserSession", lambda config: sess)
+    with TestClient(_open_app(monkeypatch)) as c:
+        assert c.post("/browser/open", json={"url": "https://example.com/a"}).status_code == 200
+        assert c.post("/browser/open", json={"url": "https://example.com/b"}).json()["code"] == "NAV_FAILED"
+        assert c.get("/health").json()["browserActive"] is True
+        sess.close.assert_not_awaited()
+
+
+def test_open_unexpected_error_closes_session_created_by_call(monkeypatch: pytest.MonkeyPatch) -> None:
+    sess = MagicMock()
+    sess.__aenter__ = AsyncMock(return_value=sess)
+    sess.close = AsyncMock()
+    sess.open_source = AsyncMock(side_effect=RuntimeError("unexpected"))
+    monkeypatch.setattr(browser_sidecar, "ResearchBrowserSession", lambda config: sess)
+    with TestClient(_open_app(monkeypatch)) as c:
+        assert c.post("/browser/open", json={"url": "https://example.com/a"}).json()["code"] == "NAV_FAILED"
+        assert c.get("/health").json()["browserActive"] is False
+    sess.close.assert_awaited()

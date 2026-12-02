@@ -63,13 +63,16 @@ class SidecarRuntime:
     def browser_active(self) -> bool:
         return self.session is not None
 
+    async def _close_session_unlocked(self) -> None:
+        if self.session is not None:
+            try:
+                await self.session.close()
+            finally:
+                self.session = None
+
     async def close_session(self) -> None:
         async with self.lock:
-            if self.session is not None:
-                try:
-                    await self.session.close()
-                finally:
-                    self.session = None
+            await self._close_session_unlocked()
 
 
 def _error_response(code: str, message: str | None = None, status_code: int | None = None) -> JSONResponse:
@@ -144,11 +147,20 @@ def create_app() -> FastAPI:
             return _error_response("URL_REJECTED")
 
         async with runtime.lock:
+            created_here: ResearchBrowserSession | None = None
             try:
                 if runtime.session is None:
                     session = ResearchBrowserSession(config)
-                    await session.__aenter__()
+                    try:
+                        await session.__aenter__()
+                    except BaseException:
+                        try:
+                            await session.close()
+                        except Exception:
+                            pass
+                        raise
                     runtime.session = session
+                    created_here = session
 
                 opened = await runtime.session.open_source(payload.url)
                 return {
@@ -158,13 +170,15 @@ def create_app() -> FastAPI:
                     "statusCode": opened.status_code,
                 }
             except ResearchEngineStageError as exc:
-                if exc.code in {"BROWSER_CRASHED", "BROWSER_LAUNCH_FAILED"} and runtime.session is not None:
-                    try:
-                        await runtime.session.close()
-                    finally:
-                        runtime.session = None
+                if exc.code in {"BROWSER_CRASHED", "BROWSER_LAUNCH_FAILED"}:
+                    await runtime._close_session_unlocked()
                 return _error_response(exc.code)
             except Exception:
+                if created_here is not None and runtime.session is created_here:
+                    try:
+                        await runtime._close_session_unlocked()
+                    except Exception:
+                        pass
                 return _error_response("NAV_FAILED")
 
     @app_instance.post("/browser/capture-selection")
@@ -182,11 +196,8 @@ def create_app() -> FastAPI:
                     "headingPath": captured.heading_path,
                 }
             except ResearchEngineStageError as exc:
-                if exc.code == "BROWSER_CRASHED" and runtime.session is not None:
-                    try:
-                        await runtime.session.close()
-                    finally:
-                        runtime.session = None
+                if exc.code == "BROWSER_CRASHED":
+                    await runtime._close_session_unlocked()
                 return _error_response(exc.code)
             except Exception:
                 return _error_response("NAV_FAILED")

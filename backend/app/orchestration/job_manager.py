@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import logging
+import time
 from collections import OrderedDict
 from typing import Any, Literal
 
@@ -14,6 +15,7 @@ from app.models.events import (
     BrowserResultPayload,
     make_command_ack,
     make_error,
+    make_research_cancelled,
     make_research_state,
     make_research_submitted,
     utc_now_iso,
@@ -25,6 +27,8 @@ from app.storage.base import SessionStoreProtocol
 logger = logging.getLogger(__name__)
 
 _MAX_TERMINAL_HISTORY = 100
+# Seconds an owning socket may be gone before its active job can be taken over by a new submit.
+_ORPHAN_GRACE_SECONDS = 10.0
 
 
 def build_research_state_event(job: JobRecord) -> dict[str, Any]:
@@ -63,6 +67,11 @@ class JobManager:
         self._user_connections: dict[str, set[WebSocket]] = {}
         self._socket_users: dict[WebSocket, str] = {}
         self._active_jobs: dict[str, JobRecord] = {}
+        # request_id -> socket that submitted the job; and monotonic time the owner went away.
+        self._job_owners: dict[str, WebSocket] = {}
+        self._owner_gone_at: dict[str, float] = {}
+        # (user_id, command_id) claimed by a command still running; claimed before any await.
+        self._inflight_commands: set[tuple[str, str]] = set()
         self._terminal_history: dict[str, OrderedDict[str, JobRecord]] = {}
         self._coordinator: ResearchCoordinator | None = None
         self._coordinator_factory = coordinator_factory
@@ -83,6 +92,8 @@ class JobManager:
             uid = getattr(job, "user_id", "local") or "local"
             if self._active_jobs.get(uid) is job:
                 self._active_jobs.pop(uid, None)
+            self._job_owners.pop(job.request_id, None)
+            self._owner_gone_at.pop(job.request_id, None)
             hist = self._terminal_history.setdefault(uid, OrderedDict())
             hist[job.request_id] = job
             while len(hist) > _MAX_TERMINAL_HISTORY:
@@ -134,12 +145,28 @@ class JobManager:
     def disconnect(self, websocket: WebSocket) -> None:
         """Unregister a disconnected socket without cancelling the active job."""
         user_id = self._socket_users.pop(websocket, None)
+        now = time.monotonic()
         if user_id is not None:
             conns = self._user_connections.get(user_id)
             if conns is not None:
                 conns.discard(websocket)
                 if not conns:
                     self._user_connections.pop(user_id, None)
+        for rid, owner in list(self._job_owners.items()):
+            if owner is websocket:
+                survivors = self._user_connections.get(user_id, set()) if user_id else set()
+                if survivors:
+                    self._job_owners[rid] = next(iter(survivors))
+                else:
+                    self._owner_gone_at.setdefault(rid, now)
+
+    def _adopt_active_job(self, websocket: WebSocket, user_id: str) -> None:
+        """Make websocket the owner of the user's active job (reconnect / second socket)."""
+        job = self._active_jobs.get(user_id)
+        if job is None:
+            return
+        self._job_owners[job.request_id] = websocket
+        self._owner_gone_at.pop(job.request_id, None)
 
     def _stamp_envelope(self, payload: dict[str, Any]) -> dict[str, Any]:
         if "eventVersion" in payload:
@@ -226,6 +253,20 @@ class JobManager:
             return False
         return self._session_store.get_processed_command(user_id, command_id) is not None
 
+    def _claim_command(self, user_id: str, command_id: str | None) -> bool:
+        """Atomically claim a commandId (no await between check and claim). False = duplicate."""
+        if not command_id:
+            return True
+        key = (user_id, command_id)
+        if key in self._inflight_commands or self._is_duplicate_command(user_id, command_id):
+            return False
+        self._inflight_commands.add(key)
+        return True
+
+    def _release_command(self, user_id: str, command_id: str | None) -> None:
+        if command_id:
+            self._inflight_commands.discard((user_id, command_id))
+
     def _record_command(
         self,
         user_id: str,
@@ -262,7 +303,7 @@ class JobManager:
         command_id: str | None = None,
     ) -> tuple[str, dict[str, Any] | None]:
         """Submit a new research job, enforcing per-user single-active-job and idempotency."""
-        if self._is_duplicate_command(user_id, command_id):
+        if not self._claim_command(user_id, command_id):
             if websocket is not None and command_id is not None:
                 await self.send_to_socket(
                     websocket,
@@ -275,6 +316,30 @@ class JobManager:
                 )
                 await self.replay_active_job(websocket, user_id=user_id)
             return ("duplicate_command", None)
+
+        try:
+            return await self._submit_job_claimed(
+                request_id=request_id,
+                query=query,
+                mode=mode,
+                websocket=websocket,
+                user_id=user_id,
+                command_id=command_id,
+            )
+        finally:
+            self._release_command(user_id, command_id)
+
+    async def _submit_job_claimed(
+        self,
+        *,
+        request_id: str,
+        query: str,
+        mode: Literal["voice", "text"],
+        websocket: WebSocket | None,
+        user_id: str,
+        command_id: str | None,
+    ) -> tuple[str, dict[str, Any] | None]:
+        await self._reclaim_orphaned_job(user_id, request_id)
 
         async with self._lock:
             active_job = self._active_jobs.get(user_id)
@@ -324,6 +389,9 @@ class JobManager:
 
             job = JobRecord(request_id=request_id, query=query, user_id=user_id, mode=mode)
             self._active_jobs[user_id] = job
+            if websocket is not None:
+                self._job_owners[request_id] = websocket
+                self._owner_gone_at.pop(request_id, None)
 
         self._record_command(
             user_id,
@@ -349,12 +417,74 @@ class JobManager:
         job.task = asyncio.create_task(self._run_job(job))
         return ("accepted", None)
 
+    def _is_orphaned(self, job: JobRecord) -> bool:
+        """True if the owner has been gone past the grace period and the user has no live socket."""
+        gone = self._owner_gone_at.get(job.request_id)
+        if gone is None or self._user_connections.get(job.user_id):
+            return False
+        return time.monotonic() - gone >= _ORPHAN_GRACE_SECONDS
+
+    async def _force_terminalize(self, job: JobRecord, reason: str) -> None:
+        """Cancel a job that has no running task (e.g. recovered queued job): nothing else will."""
+        if job.state not in ("completed", "failed", "cancelled"):
+            prev = job.state
+            job.state = "cancelled"  # type: ignore[assignment]
+            job.active_source_id = None
+            job.updated_at = utc_now_iso()
+            if self._session_store is not None:
+                try:
+                    self._session_store.save_job(job, user_id=job.user_id)
+                except Exception:
+                    logger.exception("Failed to persist force-cancelled job")
+            logbook = getattr(self._coordinator, "logbook", None)
+            if logbook is not None:
+                try:
+                    logbook.record(
+                        request_id=job.request_id,
+                        event="job_summary",
+                        to_state="cancelled",
+                        duration_ms=0,
+                        valid=True,
+                        detail=reason,
+                        metadata={"forced": True, "from_state": prev},
+                    )
+                except Exception:
+                    logger.exception("Failed to write logbook entry for force-cancelled job")
+            ev = make_research_cancelled(job.request_id, reason=reason)
+            job.final_event = ev
+        job.done_event.set()
+        await self._release_active_slot(job)
+        if job.final_event is not None:
+            await self.broadcast(job.final_event, user_id=job.user_id)
+
+    async def _reclaim_orphaned_job(self, user_id: str, new_request_id: str) -> None:
+        """Cancel an active job nobody owns so a fresh submit is not blocked."""
+        job = self._active_jobs.get(user_id)
+        if job is None or job.request_id == new_request_id or not self._is_orphaned(job):
+            return
+        logger.warning(
+            "Cancelling orphaned active job to accept new submit",
+            extra={"orphan_request_id": job.request_id, "new_request_id": new_request_id},
+        )
+        job.cancel_event.set()
+        if job.task is None or job.task.done():
+            await self._force_terminalize(job, "Orphaned job replaced by new submit")
+            return
+        if self._coordinator is not None:
+            await self._coordinator.handle_stop_research(job)
+        try:
+            await asyncio.wait_for(job.done_event.wait(), timeout=5.0)
+        except asyncio.TimeoutError:
+            logger.warning("Orphaned job did not finish cancelling", extra={"request_id": job.request_id})
+
     async def _run_job(self, job: JobRecord) -> None:
         assert self._coordinator is not None, "ResearchCoordinator must be set on JobManager"
         try:
             await self._coordinator.run(job)
         finally:
             async with self._lock:
+                self._job_owners.pop(job.request_id, None)
+                self._owner_gone_at.pop(job.request_id, None)
                 if self._active_jobs.get(job.user_id) is job:
                     self._active_jobs.pop(job.user_id, None)
                     hist = self._terminal_history.setdefault(job.user_id, OrderedDict())
@@ -392,6 +522,31 @@ class JobManager:
             )
         return (job, None)
 
+    async def _run_job_command(
+        self,
+        command: str,
+        request_id: str,
+        user_id: str,
+        command_id: str | None,
+        call: Any,
+    ) -> dict[str, Any] | None:
+        """Claim commandId atomically, run `call(job)`, record on success, release the claim."""
+        assert self._coordinator is not None
+        if not self._claim_command(user_id, command_id):
+            return None
+        try:
+            job, err = self._resolve_active_job(request_id, command, user_id=user_id)
+            if err is not None or job is None:
+                return err
+            result_err = await call(job)
+            if result_err is None:
+                self._record_command(
+                    user_id, command_id, request_id=request_id, command_type=command
+                )
+            return result_err
+        finally:
+            self._release_command(user_id, command_id)
+
     async def save_highlight(
         self,
         request_id: str,
@@ -401,17 +556,13 @@ class JobManager:
         command_id: str | None = None,
     ) -> dict[str, Any] | None:
         assert self._coordinator is not None
-        if self._is_duplicate_command(user_id, command_id):
-            return None
-        job, err = self._resolve_active_job(request_id, "save_highlight", user_id=user_id)
-        if err is not None or job is None:
-            return err
-        result_err = await self._coordinator.handle_save_highlight(job, source_id=source_id)
-        if result_err is None:
-            self._record_command(
-                user_id, command_id, request_id=request_id, command_type="save_highlight"
-            )
-        return result_err
+        return await self._run_job_command(
+            "save_highlight",
+            request_id,
+            user_id,
+            command_id,
+            lambda job: self._coordinator.handle_save_highlight(job, source_id=source_id),  # type: ignore[union-attr]
+        )
 
     async def add_note(
         self,
@@ -424,22 +575,15 @@ class JobManager:
         command_id: str | None = None,
     ) -> dict[str, Any] | None:
         assert self._coordinator is not None
-        if self._is_duplicate_command(user_id, command_id):
-            return None
-        job, err = self._resolve_active_job(request_id, "add_note", user_id=user_id)
-        if err is not None or job is None:
-            return err
-        result_err = await self._coordinator.handle_add_note(
-            job,
-            source_id=source_id,
-            text=text,
-            highlight_id=highlight_id,
+        return await self._run_job_command(
+            "add_note",
+            request_id,
+            user_id,
+            command_id,
+            lambda job: self._coordinator.handle_add_note(  # type: ignore[union-attr]
+                job, source_id=source_id, text=text, highlight_id=highlight_id
+            ),
         )
-        if result_err is None:
-            self._record_command(
-                user_id, command_id, request_id=request_id, command_type="add_note"
-            )
-        return result_err
 
     async def next_source(
         self,
@@ -450,17 +594,13 @@ class JobManager:
         source_id: str | None = None,
     ) -> dict[str, Any] | None:
         assert self._coordinator is not None
-        if self._is_duplicate_command(user_id, command_id):
-            return None
-        job, err = self._resolve_active_job(request_id, "next_source", user_id=user_id)
-        if err is not None or job is None:
-            return err
-        result_err = await self._coordinator.handle_next_source(job, source_id=source_id)
-        if result_err is None:
-            self._record_command(
-                user_id, command_id, request_id=request_id, command_type="next_source"
-            )
-        return result_err
+        return await self._run_job_command(
+            "next_source",
+            request_id,
+            user_id,
+            command_id,
+            lambda job: self._coordinator.handle_next_source(job, source_id=source_id),  # type: ignore[union-attr]
+        )
 
     async def skip_source(
         self,
@@ -471,17 +611,13 @@ class JobManager:
         source_id: str | None = None,
     ) -> dict[str, Any] | None:
         assert self._coordinator is not None
-        if self._is_duplicate_command(user_id, command_id):
-            return None
-        job, err = self._resolve_active_job(request_id, "skip_source", user_id=user_id)
-        if err is not None or job is None:
-            return err
-        result_err = await self._coordinator.handle_skip_source(job, source_id=source_id)
-        if result_err is None:
-            self._record_command(
-                user_id, command_id, request_id=request_id, command_type="skip_source"
-            )
-        return result_err
+        return await self._run_job_command(
+            "skip_source",
+            request_id,
+            user_id,
+            command_id,
+            lambda job: self._coordinator.handle_skip_source(job, source_id=source_id),  # type: ignore[union-attr]
+        )
 
     async def stop_job(
         self,
@@ -491,21 +627,24 @@ class JobManager:
         command_id: str | None = None,
     ) -> bool:
         """Signal cooperative cancellation to the matching active job."""
-        if self._is_duplicate_command(user_id, command_id):
+        if not self._claim_command(user_id, command_id):
             return True
-        async with self._lock:
-            job = self._active_jobs.get(user_id)
-            if job is None or job.request_id != request_id:
-                return False
-            logger.info("Stopping active job", extra={"request_id": request_id})
-            job.cancel_event.set()
+        try:
+            async with self._lock:
+                job = self._active_jobs.get(user_id)
+                if job is None or job.request_id != request_id:
+                    return False
+                logger.info("Stopping active job", extra={"request_id": request_id})
+                job.cancel_event.set()
 
-        if self._coordinator is not None:
-            await self._coordinator.handle_stop_research(job)
-        self._record_command(
-            user_id, command_id, request_id=request_id, command_type="stop_research"
-        )
-        return True
+            if self._coordinator is not None:
+                await self._coordinator.handle_stop_research(job)
+            self._record_command(
+                user_id, command_id, request_id=request_id, command_type="stop_research"
+            )
+            return True
+        finally:
+            self._release_command(user_id, command_id)
 
     def resolve_browser_result(
         self,
@@ -576,6 +715,8 @@ class JobManager:
         user_id: str = "local",
     ) -> None:
         """Replay missed events (seq > lastSeq) if requested, then send research.state snapshot."""
+        if websocket in self._socket_users:
+            self._adopt_active_job(websocket, user_id)
         if (
             last_seq is not None
             and request_id is not None
@@ -609,6 +750,7 @@ class JobManager:
         job = self._active_jobs.get(user_id)
         if job is None:
             return
+        self._adopt_active_job(websocket, user_id)
         await self.send_to_socket(websocket, build_research_state_event(job))
 
     async def recover_active_jobs(self) -> list[JobRecord]:
@@ -645,6 +787,7 @@ class JobManager:
                 job.cancel_event = asyncio.Event()
                 job.command_lock = asyncio.Lock()
                 self._active_jobs[user_id] = job
+                self._owner_gone_at[job.request_id] = float("-inf")  # no owner after restart
                 recovered.append(job)
 
         return recovered

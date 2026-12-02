@@ -19,7 +19,8 @@ impl SidecarClient {
             BrowserAction::Close => ("/browser/close", None, "BROWSER_CLOSE_FAILED"),
         };
         let agent: ureq::Agent = ureq::Agent::config_builder()
-            .timeout_global(Some(Duration::from_secs(45)))
+            // Keep below backend `dice_remote_browser_timeout_seconds` (30 s) so we fail first.
+            .timeout_global(Some(Duration::from_secs(25)))
             .http_status_as_error(false)
             .build()
             .into();

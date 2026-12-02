@@ -30,7 +30,11 @@ pub fn probe_health(addr: SocketAddr, marker: &str) -> bool {
     }
     let mut response = String::new();
     let _ = stream.read_to_string(&mut response);
-    response.contains(marker)
+    let status_ok = response.lines().next().is_some_and(|line| {
+        let mut parts = line.split_whitespace();
+        matches!((parts.next(), parts.next()), (Some(ver), Some("200")) if ver.starts_with("HTTP/"))
+    });
+    status_ok && response.contains(marker)
 }
 
 pub fn backend_addr() -> SocketAddr {
@@ -163,23 +167,35 @@ mod tests {
     use std::fs;
     use std::net::TcpListener;
 
-    fn serve_once(body: &'static str) -> SocketAddr {
+    fn serve_once_status(status: &'static str, body: &'static str) -> SocketAddr {
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let addr = listener.local_addr().unwrap();
         std::thread::spawn(move || {
             if let Ok((mut s, _)) = listener.accept() {
                 let mut buf = [0u8; 512];
                 let _ = s.read(&mut buf);
-                let _ = write!(s, "HTTP/1.1 200 OK\r\nContent-Length: {}\r\n\r\n{body}", body.len());
+                let _ = write!(s, "{status}\r\nContent-Length: {}\r\n\r\n{body}", body.len());
             }
         });
         addr
     }
 
+    fn serve_once(body: &'static str) -> SocketAddr {
+        serve_once_status("HTTP/1.1 200 OK", body)
+    }
+
     #[test]
-    fn probe_health_matches_marker_only() {
+    fn probe_health_requires_200_and_marker() {
         assert!(probe_health(serve_once(r#"{"service":"dice-backend"}"#), "dice-backend"));
+        assert!(probe_health(
+            serve_once_status("HTTP/1.0 200 OK", r#"{"service":"dice-backend"}"#),
+            "dice-backend"
+        ));
         assert!(!probe_health(serve_once(r#"{"service":"other"}"#), "dice-backend"));
+        assert!(!probe_health(
+            serve_once_status("HTTP/1.1 503 Service Unavailable", r#"{"service":"dice-backend"}"#),
+            "dice-backend"
+        ));
     }
 
     #[test]
