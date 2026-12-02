@@ -1973,6 +1973,75 @@ impl Speaker {
     }
 }
 
+struct TempAudioGuard(std::path::PathBuf);
+
+impl Drop for TempAudioGuard {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_file(&self.0);
+    }
+}
+
+fn open_sink_with_retry(current: &impl Fn() -> bool) -> Result<Option<rodio::MixerDeviceSink>, String> {
+    let delays_ms = [150_u64, 300];
+    let mut last_err = String::new();
+    for attempt in 0..=delays_ms.len() {
+        if !current() {
+            return Ok(None);
+        }
+        match rodio::DeviceSinkBuilder::open_default_sink() {
+            Ok(sink) => return Ok(Some(sink)),
+            Err(e) => {
+                last_err = format!("No audio output available: {e}");
+                if let Some(&ms) = delays_ms.get(attempt) {
+                    std::thread::sleep(Duration::from_millis(ms));
+                }
+            }
+        }
+    }
+    Err(last_err)
+}
+
+#[cfg(target_os = "macos")]
+fn play_speech_afplay(
+    id: u64,
+    current: &impl Fn() -> bool,
+    bytes: &[u8],
+    env: &[(f32, [f32; 3])],
+) -> Result<(), String> {
+    let path = std::env::temp_dir().join(format!("dice-tts-{}-{id}.mp3", std::process::id()));
+    std::fs::write(&path, bytes).map_err(|e| format!("Could not write temporary speech audio: {e}"))?;
+    let _guard = TempAudioGuard(path.clone());
+    let mut child = std::process::Command::new("/usr/bin/afplay")
+        .arg(&path)
+        .spawn()
+        .map_err(|e| format!("No audio output available (afplay): {e}"))?;
+
+    emit(VoiceEvent::SpeakingStarted(id));
+    let started = std::time::Instant::now();
+    let mut smoother = LevelSmoother::new(4.0);
+    loop {
+        if !current() {
+            let _ = child.kill();
+            let _ = child.wait();
+            return Ok(());
+        }
+        match child.try_wait() {
+            Ok(Some(_)) => break,
+            Ok(None) => {}
+            Err(e) => {
+                let _ = child.kill();
+                let _ = child.wait();
+                return Err(format!("afplay wait error: {e}"));
+            }
+        }
+        let idx = (started.elapsed().as_millis() as u64 / WINDOW_MS) as usize;
+        let (level, bands) = env.get(idx).copied().unwrap_or((0.0, [0.0; 3]));
+        emit(VoiceEvent::Level(smoother.update(level, bands)));
+        std::thread::sleep(Duration::from_millis(WINDOW_MS));
+    }
+    Ok(())
+}
+
 fn play_speech(state: &SpeakerState, id: u64, base: &str, token: Option<&str>, text: &str) -> Result<(), String> {
     let current = || state.generation.load(Ordering::SeqCst) == id;
     let bytes = fetch_speech(base, token, text)?;
@@ -1983,7 +2052,19 @@ fn play_speech(state: &SpeakerState, id: u64, base: &str, token: Option<&str>, t
     let env = envelope(&samples, channels, rate);
     drop(samples);
 
-    let mut sink = rodio::DeviceSinkBuilder::open_default_sink().map_err(|e| format!("No audio output available: {e}"))?;
+    let mut sink = match open_sink_with_retry(&current) {
+        Ok(Some(s)) => s,
+        Ok(None) => return Ok(()),
+        Err(e) => {
+            #[cfg(target_os = "macos")]
+            {
+                let _ = e;
+                return play_speech_afplay(id, &current, &bytes, &env);
+            }
+            #[cfg(not(target_os = "macos"))]
+            return Err(e);
+        }
+    };
     sink.log_on_drop(false);
     let player = rodio::Player::connect_new(sink.mixer());
     let source = rodio::Decoder::new(Cursor::new(bytes)).map_err(|e| format!("Could not decode speech audio: {e}"))?;
@@ -2599,5 +2680,19 @@ mod tests {
         assert_eq!(feed(&mut d, &mut t, 0.0, 2000), None);
         let (verdict, _) = feed(&mut d, &mut t, 0.0, 10_000).expect("no-speech verdict");
         assert_eq!(verdict, SilenceVerdict::NoSpeech);
+    }
+
+    #[test]
+    fn temp_audio_guard_cleans_file_and_retry_exits_when_cancelled() {
+        let path = std::env::temp_dir().join(format!("dice-tts-guard-test-{}.mp3", std::process::id()));
+        std::fs::write(&path, b"test").unwrap();
+        assert!(path.exists());
+        {
+            let _guard = TempAudioGuard(path.clone());
+        }
+        assert!(!path.exists());
+
+        let res = open_sink_with_retry(&|| false);
+        assert!(matches!(res, Ok(None)));
     }
 }
