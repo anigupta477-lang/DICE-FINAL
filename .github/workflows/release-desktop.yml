@@ -1,0 +1,91 @@
+name: Build Desktop Packages
+
+on:
+  push:
+    branches:
+      - main
+    paths:
+      - "desktop/**"
+      - ".github/workflows/release-desktop.yml"
+  pull_request:
+    paths:
+      - "desktop/**"
+      - ".github/workflows/release-desktop.yml"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  build-macos:
+    name: Package macOS (.app + .dmg)
+    runs-on: macos-latest
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: desktop
+      - name: Build release binary
+        run: cargo build --release --locked --manifest-path desktop/Cargo.toml
+      - name: Bundle DICE.app and DICE-macos-arm64.dmg
+        run: |
+          mkdir -p dist/DICE.app/Contents/MacOS
+          cp desktop/target/release/dice dist/DICE.app/Contents/MacOS/dice
+          cat > dist/DICE.app/Contents/Info.plist <<'PLIST'
+          <?xml version="1.0" encoding="UTF-8"?>
+          <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+          <plist version="1.0">
+          <dict>
+            <key>CFBundleExecutable</key>
+            <string>dice</string>
+            <key>CFBundleIdentifier</key>
+            <string>com.dice.desktop</string>
+            <key>CFBundleName</key>
+            <string>DICE</string>
+            <key>CFBundleDisplayName</key>
+            <string>DICE</string>
+            <key>CFBundlePackageType</key>
+            <string>APPL</string>
+            <key>CFBundleShortVersionString</key>
+            <string>0.1.0</string>
+            <key>CFBundleVersion</key>
+            <string>1</string>
+            <key>LSUIElement</key>
+            <true/>
+            <key>NSMicrophoneUsageDescription</key>
+            <string>DICE uses your microphone for voice-first research commands and dictation.</string>
+            <key>NSAppleEventsUsageDescription</key>
+            <string>DICE reads the active tab URL of your browser when you ask it to analyse the current tab.</string>
+          </dict>
+          </plist>
+          PLIST
+          hdiutil create -volname DICE -srcfolder dist/DICE.app -ov -format UDZO dist/DICE-macos-arm64.dmg
+      - uses: actions/upload-artifact@v4
+        with:
+          name: DICE-macos-arm64
+          path: dist/DICE-macos-arm64.dmg
+
+  build-windows:
+    name: Package Windows (dice.exe + .zip)
+    runs-on: windows-latest
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: desktop
+      - name: Build release binary
+        run: cargo build --release --locked --manifest-path desktop/Cargo.toml
+      - name: Package DICE-windows-x86_64.zip
+        shell: pwsh
+        run: |
+          New-Item -ItemType Directory -Force -Path dist/DICE-windows-x86_64 | Out-Null
+          Copy-Item desktop/target/release/dice.exe dist/DICE-windows-x86_64/dice.exe
+          Compress-Archive -Path dist/DICE-windows-x86_64/* -DestinationPath dist/DICE-windows-x86_64.zip -Force
+      - uses: actions/upload-artifact@v4
+        with:
+          name: DICE-windows-x86_64
+          path: dist/DICE-windows-x86_64.zip

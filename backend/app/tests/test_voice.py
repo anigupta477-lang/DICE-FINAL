@@ -455,3 +455,115 @@ async def test_explain_with_gemini_client_and_unavailable_sanitized():
     assert resp_err.status_code == 503
     assert resp_err.json()["code"] == "GEMINI_UNAVAILABLE"
     assert "secret-internal-gemini-error-details" not in resp_err.text
+
+
+@pytest.mark.asyncio
+async def test_explain_fetches_live_page_excerpt_for_active_source_url(monkeypatch):
+    from app.api import voice as voice_mod
+    from app.providers.gemini import GeminiClient
+
+    seen_prompts: list[str] = []
+
+    class _CapturingGemini(GeminiClient):
+        def __init__(self) -> None:
+            self._owns_client = False
+
+        async def close(self) -> None:
+            return None
+
+        async def chat_text(self, *, system_prompt: str, user_prompt: str) -> str:
+            seen_prompts.append(user_prompt)
+            return "Focused tab analysis."
+
+    async def _fake_fetch(url: str, *, max_chars: int = 4000) -> str | None:
+        if url == "https://example.com/focused-tab":
+            return "Key finding: Latency dropped by 42% in production."
+        return None
+
+    monkeypatch.setattr(voice_mod, "_fetch_page_excerpt", _fake_fetch)
+    cfg = _make_voice_settings().model_copy(update={"dice_llm_provider": "gemini"})
+    app = create_app(settings=cfg, ollama_client=_CapturingGemini())
+    with TestClient(app) as client:
+        resp = client.post(
+            "/api/voice/explain",
+            json={
+                "prompt": "Analyse this tab",
+                "activeSourceTitle": "Focused Tab",
+                "activeSourceUrl": "https://example.com/focused-tab",
+            },
+        )
+    assert resp.status_code == 200
+    assert resp.json()["text"] == "Focused tab analysis."
+    assert any("Latency dropped by 42% in production." in p for p in seen_prompts)
+
+    async def _none_fetch(url: str, *, max_chars: int = 4000) -> str | None:
+        return None
+
+    monkeypatch.setattr(voice_mod, "_fetch_page_excerpt", _none_fetch)
+    with TestClient(app) as client:
+        resp2 = client.post(
+            "/api/voice/explain",
+            json={"prompt": "Analyse this tab", "activeSourceUrl": "https://example.com/empty"},
+        )
+    assert resp2.status_code == 200
+
+
+@pytest.mark.asyncio
+async def test_explain_standalone_tab_skips_unrelated_session_and_extracts_meta(monkeypatch):
+    from app.api import voice as voice_mod
+    from app.providers.gemini import GeminiClient
+
+    seen_prompts: list[str] = []
+
+    class _CapturingGemini(GeminiClient):
+        def __init__(self) -> None:
+            self._owns_client = False
+
+        async def close(self) -> None:
+            return None
+
+        async def chat_text(self, *, system_prompt: str, user_prompt: str) -> str:
+            seen_prompts.append(user_prompt)
+            return "Weather summary."
+
+    class _FakeResp:
+        status_code = 200
+        text = (
+            "<html><head><title>Bengaluru Weather</title>"
+            '<meta name="description" content="Partly cloudy, 24C with light winds.">'
+            "</head><body><h1>Today</h1></body></html>"
+        )
+
+    class _FakeAsyncClient:
+        def __init__(self, **kwargs):
+            pass
+
+        async def __aenter__(self):
+            return self
+
+        async def __aexit__(self, *args):
+            return False
+
+        async def get(self, url: str):
+            return _FakeResp()
+
+        async def aclose(self):
+            return None
+
+    monkeypatch.setattr(voice_mod, "validate_url", lambda url, allow_private=False: (True, "ok"))
+    monkeypatch.setattr(voice_mod.httpx, "AsyncClient", _FakeAsyncClient)
+    cfg = _make_voice_settings().model_copy(update={"dice_llm_provider": "gemini"})
+    app = create_app(settings=cfg, ollama_client=_CapturingGemini())
+    with TestClient(app) as client:
+        resp = client.post(
+            "/api/voice/explain",
+            json={
+                "prompt": "Analyse this browser tab.",
+                "activeSourceTitle": "Bengaluru Weather",
+                "activeSourceUrl": "https://weather.com/today",
+            },
+        )
+    assert resp.status_code == 200
+    assert seen_prompts
+    assert "Research topic:" not in seen_prompts[0]
+    assert "Partly cloudy, 24C with light winds." in seen_prompts[0]

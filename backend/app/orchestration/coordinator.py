@@ -63,6 +63,22 @@ BroadcastFn = Callable[[dict[str, Any]], Awaitable[None]]
 
 _DEFAULT_ENGINE_ERROR = "Research engine failed to discover usable sources."
 _TAVILY_SECRET_RE = re.compile(r"tvly-[A-Za-z0-9_-]+")
+_SPOKEN_PREAMBLE_RE = re.compile(
+    r"^(?:hey\s+dice[,\s]+|okay[,\s]+|ok[,\s]+|please\s+|can\s+you\s+|could\s+you\s+|would\s+you\s+|i\s+want\s+to\s+know\s+(?:about\s+)?|find\s+me\s+|can\s+you\s+find\s+(?:me\s+)?|research\s+|search\s+(?:for\s+)?|look\s+up\s+)+",
+    re.IGNORECASE,
+)
+_SPOKEN_FILLER_RE = re.compile(r"\b(?:uh+|um+|er+|ah+)\b[,\s]*", re.IGNORECASE)
+
+
+def _clean_spoken_query(raw: str) -> str:
+    """Strip conversational preambles and hesitation fillers while preserving clean queries."""
+    original = raw.strip()
+    if not original:
+        return original
+    cleaned = _SPOKEN_FILLER_RE.sub(" ", original)
+    cleaned = _SPOKEN_PREAMBLE_RE.sub("", cleaned).strip(" ,.?!;:")
+    cleaned = re.sub(r"\s+", " ", cleaned).strip()
+    return cleaned or original
 _BEARER_SECRET_RE = re.compile(r"Bearer\s+[A-Za-z0-9._\-+/=]+", re.IGNORECASE)
 _AUTH_HEADER_RE = re.compile(
     r"(Authorization\s*:\s*)(?!\s*Bearer\b)[^\r\n,;]+",
@@ -372,6 +388,36 @@ class ResearchCoordinator:
                     extra={"request_id": job.request_id},
                 )
 
+    async def _refine_discovery_query(self, raw_query: str) -> str:
+        """Clean spoken fillers/preambles and optionally distill long spoken prompts with Gemini."""
+        cleaned = _clean_spoken_query(raw_query)
+        if (
+            self.settings.dice_llm_provider != "gemini"
+            or not self.settings.gemini_api_key
+            or len(cleaned.split()) <= 4
+        ):
+            return cleaned
+        client = GeminiClient(self.settings)
+        try:
+            refined = await asyncio.wait_for(
+                client.chat_text(
+                    system_prompt=(
+                        "Convert the user's spoken request into a concise, high-signal web search query "
+                        "(at most 12 words). Return ONLY the plain search query with no quotes or explanation."
+                    ),
+                    user_prompt=cleaned,
+                ),
+                timeout=4.0,
+            )
+            refined = re.sub(r"\s+", " ", refined.strip().strip("\"'")).strip()
+            if refined and len(refined.split()) <= 16:
+                return refined
+        except Exception:
+            logger.debug("Query refinement skipped; using cleaned spoken query", exc_info=True)
+        finally:
+            await client.close()
+        return cleaned
+
     def _find_source(self, job: JobRecord, source_id: str | None) -> tuple[int, SourceItem] | None:
         if source_id is None:
             return None
@@ -494,8 +540,9 @@ class ResearchCoordinator:
             self._persist(job)
             await self._emit_agent(job, "scout_swarm", "running", "Discovering sources")
 
+            search_query = await self._refine_discovery_query(job.query)
             discovered = await self.research_engine.discover_sources(
-                job.query,
+                search_query,
                 max_sources=self.settings.dice_max_sources,
                 cancel_event=job.cancel_event,
             )

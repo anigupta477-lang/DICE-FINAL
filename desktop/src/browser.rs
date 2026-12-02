@@ -8,6 +8,13 @@ use serde_json::Value;
 use std::process::Command;
 use std::time::Duration;
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ActiveBrowserTab {
+    pub url: String,
+    pub title: String,
+    pub app: String,
+}
+
 #[derive(Debug, Clone)]
 pub struct SidecarClient {
     pub base_url: String,
@@ -45,6 +52,122 @@ pub fn open_in_default_browser(url: &str) -> Result<(), (String, String)> {
     spawn
         .map(|_| ())
         .map_err(|e| ("SOURCE_OPEN_FAILED".to_string(), format!("Failed to open default browser: {e}")))
+}
+
+fn parse_browser_tab_output(raw: &str) -> Option<ActiveBrowserTab> {
+    let line = raw.lines().find(|l| !l.trim().is_empty())?;
+    let mut parts = line.splitn(3, '\t');
+    let app = parts.next()?.trim();
+    let url = parts.next()?.trim();
+    let title = parts.next().unwrap_or("").trim();
+    let valid_url = validate_http_url(url).ok()?.to_string();
+    let resolved_title = if title.is_empty() { valid_url.clone() } else { title.to_string() };
+    Some(ActiveBrowserTab {
+        url: valid_url,
+        title: resolved_title,
+        app: app.to_string(),
+    })
+}
+
+/// Returns the focused (or frontmost open) HTTP(S) browser tab on macOS.
+pub fn active_browser_tab() -> Option<ActiveBrowserTab> {
+    #[cfg(target_os = "macos")]
+    {
+        const SUPPORTED: [&str; 9] = [
+            "Search",
+            "Safari",
+            "Safari Technology Preview",
+            "Arc",
+            "Google Chrome",
+            "Brave Browser",
+            "Microsoft Edge",
+            "Vivaldi",
+            "Opera",
+        ];
+
+        let front_out = Command::new("osascript")
+            .args([
+                "-e",
+                r#"tell application "System Events" to get name of first application process whose frontmost is true"#,
+            ])
+            .output()
+            .ok();
+        let front = front_out
+            .as_ref()
+            .filter(|o| o.status.success())
+            .map(|o| String::from_utf8_lossy(&o.stdout).trim().to_string())
+            .unwrap_or_default();
+
+        let running_out = Command::new("osascript")
+            .args([
+                "-e",
+                r#"tell application "System Events" to get name of every application process whose background only is false"#,
+            ])
+            .output()
+            .ok();
+        let running: Vec<String> = running_out
+            .as_ref()
+            .filter(|o| o.status.success())
+            .map(|o| {
+                String::from_utf8_lossy(&o.stdout)
+                    .split(',')
+                    .map(|s| s.trim().to_string())
+                    .filter(|s| !s.is_empty())
+                    .collect()
+            })
+            .unwrap_or_default();
+
+        let mut candidates: Vec<&str> = Vec::new();
+        if let Some(f) = SUPPORTED.iter().copied().find(|&b| b.eq_ignore_ascii_case(&front)) {
+            candidates.push(f);
+        }
+        for &b in &SUPPORTED {
+            if !candidates.contains(&b) && (running.is_empty() || running.iter().any(|r| r.eq_ignore_ascii_case(b))) {
+                candidates.push(b);
+            }
+        }
+
+        for app in candidates {
+            let safari_dict = matches!(app, "Search" | "Safari" | "Safari Technology Preview" | "Orion");
+            let script = if safari_dict {
+                format!(
+                    "tell application \"{app}\"\n\
+                     if (count of windows) > 0 then\n\
+                         set t to current tab of front window\n\
+                         if t is not missing value then\n\
+                             return \"{app}\" & (character id 9) & (URL of t) & (character id 9) & (name of t)\n\
+                         end if\n\
+                     end if\n\
+                     end tell\n\
+                     return \"\""
+                )
+            } else {
+                format!(
+                    "tell application \"{app}\"\n\
+                     if (count of windows) > 0 then\n\
+                         set t to active tab of front window\n\
+                         if t is not missing value then\n\
+                             return \"{app}\" & (character id 9) & (URL of t) & (character id 9) & (title of t)\n\
+                         end if\n\
+                     end if\n\
+                     end tell\n\
+                     return \"\""
+                )
+            };
+            if let Ok(out) = Command::new("osascript").args(["-e", &script]).output() {
+                if out.status.success() {
+                    if let Some(tab) = parse_browser_tab_output(&String::from_utf8_lossy(&out.stdout)) {
+                        return Some(tab);
+                    }
+                }
+            }
+        }
+        None
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        None
+    }
 }
 
 /// Reads plain text from the OS clipboard for highlight capture in default-browser mode.
@@ -185,5 +308,28 @@ mod tests {
             .expect("close should be a clean no-op");
         assert_eq!(res["status"], "closed");
         assert_eq!(res["browserActive"], false);
+    }
+
+    #[test]
+    fn parses_active_browser_tab_output_and_rejects_internal_urls() {
+        let chrome = parse_browser_tab_output("Google Chrome\thttps://example.com/news\tExample News\n")
+            .expect("valid chrome tab");
+        assert_eq!(chrome.app, "Google Chrome");
+        assert_eq!(chrome.url, "https://example.com/news");
+        assert_eq!(chrome.title, "Example News");
+
+        let no_title = parse_browser_tab_output("Safari\thttps://rust-lang.org\t")
+            .expect("missing title falls back to url");
+        assert_eq!(no_title.title, "https://rust-lang.org");
+
+        let search_app = parse_browser_tab_output("Search\thttps://weather.com/today\tWeather Forecast\n")
+            .expect("valid Search.app tab");
+        assert_eq!(search_app.app, "Search");
+        assert_eq!(search_app.url, "https://weather.com/today");
+        assert_eq!(search_app.title, "Weather Forecast");
+
+        assert!(parse_browser_tab_output("Safari\tfavorites://\tStart Page").is_none());
+        assert!(parse_browser_tab_output("Google Chrome\tchrome://settings\tSettings").is_none());
+        assert!(parse_browser_tab_output("").is_none());
     }
 }

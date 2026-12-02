@@ -377,6 +377,7 @@ pub enum Message {
     SkipSource,
     AddNote,
     OpenUrl(String),
+    AnalyseTab,
     Stop,
     Copy,
     ClosePanel,
@@ -524,6 +525,7 @@ pub fn command_for(cmd: &VoiceCommand) -> Option<Command> {
         | VoiceCommand::ToggleHistory
         | VoiceCommand::SetHandsFree(_)
         | VoiceCommand::SummarizeSession
+        | VoiceCommand::AnalyseTab
         | VoiceCommand::Empty => None,
     }
 }
@@ -984,12 +986,6 @@ impl App {
         }
     }
 
-    /// Starts a research job. Returns a readable reason when it cannot start.
-    fn submit(&mut self, query: &str, by_voice: bool) -> Result<(), String> {
-        let prev = self.research.clone();
-        self.submit_with_prev(query, by_voice, prev)
-    }
-
     fn submit_with_prev(&mut self, query: &str, by_voice: bool, prev: Research) -> Result<(), String> {
         let query = query.trim().to_string();
         if query.is_empty() {
@@ -1064,7 +1060,12 @@ impl App {
         self.voice_error = None;
         self.auto_turn = false;
         self.recompute_visual();
-        let cfg = SilenceConfig { no_speech_ms: REOPEN_NO_SPEECH_MS, ..SilenceConfig::default() };
+        let cfg = SilenceConfig {
+            silence_ms: 1800,
+            no_speech_ms: if auto { REOPEN_NO_SPEECH_MS } else { 7500 },
+            max_ms: 45_000,
+            ..SilenceConfig::default()
+        };
         match Recorder::start_with(cfg) {
             Ok(r) => {
                 self.recorder = Some(r);
@@ -1111,21 +1112,56 @@ impl App {
         )
     }
 
-    fn explain_query(&mut self, prompt: &str) -> Task<Message> {
+    fn explain_query(&mut self, prompt: &str, force_browser_tab: bool) -> Task<Message> {
         self.voice_gen = self.voice_gen.wrapping_add(1);
         let gen = self.voice_gen;
         self.busy = Some(Busy::Thinking);
+        if force_browser_tab {
+            self.voice_error = None;
+            self.dice_line = Some("Analysing current browser tab\u{2026}".into());
+        }
         self.recompute_visual();
         let r = &self.research;
-        let ctx = ExplainContext {
-            request_id: r.request_id.clone(),
-            active_source_title: r.active_source().map(|s| s.title.clone()),
-            active_source_url: r.active_source().map(|s| s.url.clone()),
-            latest_highlight: r.highlights.last().map(|h| h.passage.clone()),
+        let mut ctx = if force_browser_tab {
+            ExplainContext {
+                request_id: None,
+                active_source_title: None,
+                active_source_url: None,
+                latest_highlight: None,
+            }
+        } else {
+            ExplainContext {
+                request_id: r.request_id.clone(),
+                active_source_title: r.active_source().map(|s| s.title.clone()),
+                active_source_url: r.active_source().map(|s| s.url.clone()),
+                latest_highlight: r.highlights.last().map(|h| h.passage.clone()),
+            }
         };
         let (base, token, prompt) = (http_base(), self.token(), prompt.to_string());
         Task::perform(
-            blocking(move || voice::explain(&base, token.as_deref(), &prompt, &ctx)),
+            blocking(move || {
+                if force_browser_tab {
+                    let Some(tab) = crate::browser::active_browser_tab() else {
+                        return Err("No open web page found in your browser.".into());
+                    };
+                    ctx.active_source_url = Some(tab.url);
+                    ctx.active_source_title = Some(tab.title);
+                } else {
+                    let lower = prompt.to_lowercase();
+                    let wants_focused_tab = ctx.active_source_url.is_none()
+                        || lower.contains("tab")
+                        || lower.contains("browser")
+                        || lower.contains("looking at");
+                    if wants_focused_tab {
+                        if let Some(tab) = crate::browser::active_browser_tab() {
+                            ctx.active_source_url = Some(tab.url);
+                            ctx.active_source_title = Some(tab.title);
+                            ctx.request_id = None;
+                        }
+                    }
+                }
+                voice::explain(&base, token.as_deref(), &prompt, &ctx)
+            }),
             move |r| Message::Explained(gen, r),
         )
     }
@@ -1209,6 +1245,13 @@ impl App {
         let r = &self.research;
         match &cmd {
             VoiceCommand::Research(q) | VoiceCommand::Query(q) => self.start_research(q, by_voice),
+            VoiceCommand::AnalyseTab => {
+                if !self.connected() {
+                    self.reply(by_voice, "Backend offline.", false);
+                } else {
+                    return self.explain_query("Analyse and summarize the current browser tab.", true);
+                }
+            }
             VoiceCommand::StopSpeaking => {
                 self.voice_gen = self.voice_gen.wrapping_add(1);
                 self.busy = None;
@@ -1275,7 +1318,7 @@ impl App {
             VoiceCommand::StillSearching => {
                 self.reply(by_voice, "Still looking for sources. Say status to check progress.", false);
             }
-            VoiceCommand::Explain(prompt) => return self.explain_query(prompt),
+            VoiceCommand::Explain(prompt) => return self.explain_query(prompt, false),
             VoiceCommand::CopySummary => {
                 let text = markdown(self.displayed());
                 self.export_msg = Some("Copied summary to clipboard".into());
@@ -1392,7 +1435,10 @@ impl App {
                 self.reply(by_voice, msg, false);
             }
             VoiceCommand::SummarizeSession => {
-                return self.explain_query("Summarize our key findings, highlights, and notes from this research session.");
+                return self.explain_query(
+                    "Summarize our key findings, highlights, and notes from this research session.",
+                    false,
+                );
             }
             VoiceCommand::Empty => {
                 self.reply(by_voice, UNCLEAR_SPEECH, true);
@@ -1826,12 +1872,14 @@ impl App {
             Message::Ask => {
                 if self.can_ask() {
                     let query = self.query.clone();
-                    if self.research.state.is_active() {
-                        self.query.clear();
-                        let cmd = voice::parse_conversational_command(&query, self.research.state);
-                        return self.run_voice_command(cmd, false);
-                    }
-                    let _ = self.submit(&query, false);
+                    self.query.clear();
+                    let cmd = voice::parse_conversational_command(&query, self.research.state);
+                    return self.run_voice_command(cmd, false);
+                }
+            }
+            Message::AnalyseTab => {
+                if self.connected() && self.busy.is_none() {
+                    return self.explain_query("Analyse and summarize the current browser tab.", true);
                 }
             }
             Message::SaveHighlight => self.send(&Command::SaveHighlight),
@@ -2217,6 +2265,10 @@ impl App {
             text("DICE").size(18).color(INK),
             badge,
             space::horizontal(),
+            button(text("Analyse tab").size(12))
+                .on_press_maybe((self.connected() && self.busy.is_none()).then_some(Message::AnalyseTab))
+                .style(theme::secondary_button)
+                .padding([3, 8]),
             tooltip(
                 button(text("Metrics").size(12))
                     .on_press(Message::OpenObservability)
@@ -2890,6 +2942,7 @@ mod tests {
             sidecar_sup: Supervisor::default(),
             backend_status: ServiceStatus::Starting,
             sidecar_status: ServiceStatus::Starting,
+            observability_opened: false,
             sidecar: SidecarClient { base_url: format!("http://127.0.0.1:{}", services::sidecar_port()), token: String::new() },
             ws_tx: None,
             ws_state: WsState::Offline("offline".into()),

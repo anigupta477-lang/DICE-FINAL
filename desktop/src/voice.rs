@@ -180,6 +180,8 @@ pub enum VoiceCommand {
     SetHandsFree(bool),
     /// "summarize everything" / "what did we find so far".
     SummarizeSession,
+    /// "analyse tab" / "analyze this tab" / "inspect current browser tab".
+    AnalyseTab,
     /// A plain question while sources are still being discovered (a spoken hint, no action).
     StillSearching,
     /// Nothing intelligible was said.
@@ -515,7 +517,7 @@ fn is_deictic_target(w: &[&str], allow_bare: bool) -> bool {
         i += 1;
     }
     let mut j = i;
-    while j < w.len() && matches!(w[j], "the" | "this" | "that" | "current" | "active" | "latest" | "last" | "saved") {
+    while j < w.len() && matches!(w[j], "the" | "this" | "that" | "current" | "active" | "focused" | "my" | "browser" | "latest" | "last" | "saved") {
         j += 1;
     }
     if j < w.len() && (EXPLAIN_NOUNS.contains(&w[j]) || NOUNS.contains(&w[j])) {
@@ -535,6 +537,35 @@ fn is_deictic_target(w: &[&str], allow_bare: bool) -> bool {
     }
 }
 
+fn is_analyse_tab(w: &[&str]) -> bool {
+    match w {
+        [verb, mid @ .., "tab"]
+            if matches!(
+                *verb,
+                "analyse" | "analyze" | "scan" | "inspect" | "check" | "review" | "read" | "explain" | "summarize" | "summarise"
+            ) && mid.iter().all(|m| {
+                matches!(
+                    *m,
+                    "the" | "this" | "that" | "my" | "current" | "active" | "focused" | "browser" | "open"
+                )
+            }) =>
+        {
+            true
+        }
+        ["look" | "check", "at", mid @ .., "tab"]
+            if mid.iter().all(|m| {
+                matches!(
+                    *m,
+                    "the" | "this" | "that" | "my" | "current" | "active" | "focused" | "browser" | "open"
+                )
+            }) =>
+        {
+            true
+        }
+        _ => false,
+    }
+}
+
 fn is_explain(w: &[&str]) -> bool {
     if matches!(
         w,
@@ -543,13 +574,22 @@ fn is_explain(w: &[&str]) -> bool {
             | ["what's", "this" | "that"]
             | ["what", "is", "this", "about"]
             | ["what's", "this", "about"]
-            | ["summarize"]
+            | ["what", "am", "i", "looking", "at"]
+            | ["what's" | "whats", "on", "my", "screen" | "tab" | "browser"]
+            | ["summarize" | "summarise" | "analyse" | "analyze"]
             | ["give", "me", "a", "summary"]
             | ["tell", "me", "more"]
     ) {
         return true;
     }
-    if let Some(rest) = w.strip_prefix(&["explain"]).or_else(|| w.strip_prefix(&["summarize"])) {
+    if let Some(rest) = w
+        .strip_prefix(&["explain"])
+        .or_else(|| w.strip_prefix(&["summarize"]))
+        .or_else(|| w.strip_prefix(&["summarise"]))
+        .or_else(|| w.strip_prefix(&["analyse"]))
+        .or_else(|| w.strip_prefix(&["analyze"]))
+        .or_else(|| w.strip_prefix(&["read"]))
+    {
         return is_deictic_target(rest, true);
     }
     if let Some(rest) = w.strip_prefix(&["tell", "me", "about"]) {
@@ -1156,6 +1196,9 @@ fn parse_clause(raw: &str) -> VoiceCommand {
     if is_summarize_session(&w) {
         return VoiceCommand::SummarizeSession;
     }
+    if is_analyse_tab(&w) {
+        return VoiceCommand::AnalyseTab;
+    }
     if let Some(hm) = parse_highlight_match(raw) {
         return hm;
     }
@@ -1250,8 +1293,14 @@ pub fn parse_command(transcript: &str) -> VoiceCommand {
 
 fn is_session_contextual_query(q: &str) -> bool {
     let lower = q.to_lowercase().replace('\u{2019}', "'");
-    const PHRASES: [&str; 17] = [
+    const PHRASES: [&str; 23] = [
         "this page",
+        "this tab",
+        "current tab",
+        "my tab",
+        "browser tab",
+        "focused tab",
+        "looking at",
         "this source",
         "this article",
         "this site",
@@ -1272,9 +1321,9 @@ fn is_session_contextual_query(q: &str) -> bool {
     if PHRASES.iter().any(|p| lower.contains(p)) {
         return true;
     }
-    const WORDS: [&str; 13] = [
+    const WORDS: [&str; 16] = [
         "this", "these", "it", "it's", "its", "above", "summarize", "summarise",
-        "explain", "highlights", "notes", "elaborate", "clarify",
+        "analyse", "analyze", "explain", "highlights", "notes", "elaborate", "clarify", "tab",
     ];
     lower
         .split(|c: char| !c.is_alphanumeric() && c != '\'')
@@ -2694,5 +2743,33 @@ mod tests {
 
         let res = open_sink_with_retry(&|| false);
         assert!(matches!(res, Ok(None)));
+    }
+
+    #[test]
+    fn focused_tab_analysis_routes_to_explain_in_idle_and_reviewing() {
+        for phrase in [
+            "analyse tab",
+            "analyze tab",
+            "scan tab",
+            "inspect this tab",
+            "analyse this tab",
+            "analyze the current browser tab",
+            "look at this tab",
+        ] {
+            assert_eq!(
+                parse_conversational_command(phrase, ResearchState::Idle),
+                VoiceCommand::AnalyseTab,
+                "expected AnalyseTab in Idle for {phrase:?}"
+            );
+            assert_eq!(
+                parse_conversational_command(phrase, ResearchState::Reviewing),
+                VoiceCommand::AnalyseTab,
+                "expected AnalyseTab in Reviewing for {phrase:?}"
+            );
+        }
+        assert!(matches!(
+            parse_conversational_command("summarize this page", ResearchState::Idle),
+            VoiceCommand::Explain(_)
+        ));
     }
 }

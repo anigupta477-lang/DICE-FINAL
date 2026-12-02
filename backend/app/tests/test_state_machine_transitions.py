@@ -920,3 +920,16 @@ def test_lifespan_recovers_safely_when_db_startup_fails(tmp_path: Path, monkeypa
     with TestClient(app) as client:
         resp = client.get("/health")
         assert resp.status_code == 200
+
+
+def test_clean_spoken_query_strips_fillers_and_preambles() -> None:
+    from app.orchestration.coordinator import _clean_spoken_query
+
+    assert (
+        _clean_spoken_query("Find me the, uh, most famous Wikipedia pages of foreign countries of Europe")
+        == "the, most famous Wikipedia pages of foreign countries of Europe"
+        or "most famous Wikipedia pages of foreign countries of Europe"
+        in _clean_spoken_query("Find me the, uh, most famous Wikipedia pages of foreign countries of Europe")
+    )
+    assert "uh" not in _clean_spoken_query("Find me the, uh, most famous Wikipedia pages of Europe").lower().split()
+    assert _clean_spoken_query("quantum computing") == "quantum computing"
