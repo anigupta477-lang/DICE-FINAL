@@ -239,6 +239,7 @@ pub struct App {
     backend_status: ServiceStatus,
     sidecar_status: ServiceStatus,
     sidecar: SidecarClient,
+    observability_opened: bool,
 
     // research
     ws_tx: Option<mpsc::UnboundedSender<String>>,
@@ -370,6 +371,7 @@ pub enum Message {
     Stop,
     Copy,
     ClosePanel,
+    OpenObservability,
     Quit,
     /// Children are stopped; leave the event loop.
     ExitNow,
@@ -419,6 +421,49 @@ pub fn http_base_from(ws_url: &str) -> String {
         None => ("http", ws_url),
     };
     format!("{scheme}://{}", rest.split(['/', '?']).next().unwrap_or(rest))
+}
+
+/// Live observability dashboard URL derived from a WebSocket URL.
+pub fn observability_url_from(ws_url: &str) -> String {
+    format!("{}/observability", http_base_from(ws_url))
+}
+
+/// Live observability dashboard URL for the configured backend.
+pub fn observability_url() -> String {
+    observability_url_from(&services::backend_ws_url())
+}
+
+fn should_auto_open_observability() -> bool {
+    if std::env::var("DICE_SELFTEST_PANEL").ok().as_deref() == Some("1") {
+        return false;
+    }
+    match std::env::var("DICE_AUTO_OPEN_OBSERVABILITY") {
+        Ok(v) => {
+            let trimmed = v.trim();
+            !(trimmed == "0" || trimmed.eq_ignore_ascii_case("false") || trimmed.eq_ignore_ascii_case("no"))
+        }
+        Err(_) => true,
+    }
+}
+
+fn open_in_browser(url: &str) {
+    #[cfg(target_os = "windows")]
+    {
+        use std::os::windows::process::CommandExt;
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+        let _ = std::process::Command::new("cmd")
+            .args(["/C", "start", "", url])
+            .creation_flags(CREATE_NO_WINDOW)
+            .spawn();
+    }
+    #[cfg(target_os = "macos")]
+    {
+        let _ = std::process::Command::new("open").arg(url).spawn();
+    }
+    #[cfg(not(any(target_os = "windows", target_os = "macos")))]
+    {
+        let _ = std::process::Command::new("xdg-open").arg(url).spawn();
+    }
 }
 
 /// Appends `?token=` (accepted by the backend's `extract_ws_token`) when a token exists.
@@ -612,6 +657,11 @@ fn boot() -> (App, Task<Message>) {
         backend_up,
         "backend not found (set up backend/ or start it manually)",
     );
+    let mut observability_opened = false;
+    if matches!(backend_status, ServiceStatus::Ready { .. }) && should_auto_open_observability() {
+        open_in_browser(&observability_url());
+        observability_opened = true;
+    }
 
     let token = std::env::var("DICE_SIDECAR_TOKEN")
         .ok()
@@ -672,6 +722,7 @@ fn boot() -> (App, Task<Message>) {
         backend_status,
         sidecar_status,
         sidecar,
+        observability_opened,
         ws_tx: None,
         ws_state: WsState::Connecting,
         research: Research::default(),
@@ -1411,7 +1462,16 @@ impl App {
             },
             Message::Service(which, status) => {
                 match which {
-                    Service::Backend => self.backend_status = status,
+                    Service::Backend => {
+                        if matches!(status, ServiceStatus::Ready { .. })
+                            && !self.observability_opened
+                            && should_auto_open_observability()
+                        {
+                            open_in_browser(&observability_url());
+                            self.observability_opened = true;
+                        }
+                        self.backend_status = status;
+                    }
                     Service::Sidecar => self.sidecar_status = status,
                 }
                 self.recompute_visual();
@@ -1448,6 +1508,7 @@ impl App {
             Message::Stop => self.send(&Command::Stop),
             Message::Copy => return iced::clipboard::write(markdown(self.displayed())),
             Message::ClosePanel => return self.close_panel(),
+            Message::OpenObservability => open_in_browser(&observability_url()),
             Message::Quit => return self.begin_shutdown(),
             Message::ExitNow => return iced::exit(),
             Message::OfflineTick => self.recompute_visual(),
@@ -1747,6 +1808,14 @@ impl App {
             text("DICE").size(18).color(INK),
             badge,
             space::horizontal(),
+            tooltip(
+                button(text("Metrics").size(12))
+                    .on_press(Message::OpenObservability)
+                    .style(theme::secondary_button)
+                    .padding([3, 10]),
+                text("Open live Observability Dashboard").size(12),
+                tooltip::Position::Bottom,
+            ),
             button(text(history_label).size(12))
                 .on_press(Message::ToggleHistory)
                 .style(theme::secondary_button)
@@ -2173,6 +2242,18 @@ mod tests {
     #[test]
     fn job_active_line_offers_stop() {
         assert!(JOB_ACTIVE_LINE.contains("Say stop"));
+    }
+
+    #[test]
+    fn observability_url_tracks_ws_base() {
+        assert_eq!(
+            observability_url_from("ws://127.0.0.1:8000/ws/research"),
+            "http://127.0.0.1:8000/observability"
+        );
+        assert_eq!(
+            observability_url_from("wss://dice.example.com/ws/research?token=abc"),
+            "https://dice.example.com/observability"
+        );
     }
 
     #[test]
