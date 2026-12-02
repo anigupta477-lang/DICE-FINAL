@@ -931,6 +931,11 @@ impl App {
 
     /// Starts a research job. Returns a readable reason when it cannot start.
     fn submit(&mut self, query: &str, by_voice: bool) -> Result<(), String> {
+        let prev = self.research.clone();
+        self.submit_with_prev(query, by_voice, prev)
+    }
+
+    fn submit_with_prev(&mut self, query: &str, by_voice: bool, prev: Research) -> Result<(), String> {
         let query = query.trim().to_string();
         if query.is_empty() {
             return Err("Nothing to research.".into());
@@ -941,7 +946,7 @@ impl App {
         if self.research.state.is_active() {
             return Err("A research job is already running.".into());
         }
-        self.pre_submit = Some(self.research.clone());
+        self.pre_submit = Some(prev);
         self.research.begin(protocol::new_id(), query.clone());
         self.agents = default_agents();
         self.voice_started = by_voice;
@@ -1080,17 +1085,37 @@ impl App {
         self.note.clear();
         self.voice_error = None;
         self.dice_line = None;
+        let prev = self.research.clone();
         if self.research.state.is_active() {
-            // Let `submit()` replace the active job atomically via `replaceActive: true`
+            // Let `submit_with_prev()` replace the active job atomically via `replaceActive: true`
             // without racing `Command::Stop` ahead of `Command::Submit`.
             self.research = Research::default();
             self.agents = default_agents();
         }
         self.query = q.to_string();
-        if let Err(e) = self.submit(q, by_voice) {
+        if let Err(e) = self.submit_with_prev(q, by_voice, prev.clone()) {
+            self.research = self.pre_submit.take().unwrap_or(prev);
             self.voice_error = Some(e.clone());
             self.reply(by_voice, &e, false);
         }
+    }
+
+    fn stop_research(&mut self) {
+        self.reopen_after_speech = false;
+        self.speaker.stop();
+        self.speaking = false;
+        let Some(tx) = &self.ws_tx else {
+            self.voice_error = Some("Backend offline.".into());
+            return;
+        };
+        let req_id = self.research.request_id.as_deref().unwrap_or("");
+        let active = self.research.active_source_id.as_deref();
+        let _ = tx.unbounded_send(protocol::encode_command(&Command::Stop, req_id, active));
+        if self.research.state.is_active() {
+            self.research.step = "Stopping\u{2026}".into();
+        }
+        self.voice_error = None;
+        self.dice_line = Some("Stopping research\u{2026}".into());
     }
 
     /// "Cancel": stop listening or speaking; research keeps running.
@@ -1116,18 +1141,12 @@ impl App {
                 self.reopen_after_speech = false;
             }
             VoiceCommand::Stop => {
-                self.reopen_after_speech = false;
-                self.speaker.stop();
-                self.speaking = false;
                 if self.research.state.is_active() {
-                    let req_id = self.research.request_id.as_deref().unwrap_or("");
-                    if let Some(tx) = &self.ws_tx {
-                        let active = self.research.active_source_id.as_deref();
-                        let _ = tx.unbounded_send(protocol::encode_command(&Command::Stop, req_id, active));
-                    }
-                    self.research.step = "Stopping\u{2026}".into();
-                    self.voice_error = None;
-                    self.dice_line = Some("Stopping research\u{2026}".into());
+                    self.stop_research();
+                } else {
+                    self.reopen_after_speech = false;
+                    self.speaker.stop();
+                    self.speaking = false;
                 }
             }
             VoiceCommand::Cancel => self.cancel_voice(),
@@ -1767,19 +1786,7 @@ impl App {
                 }
             }
             Message::Stop => {
-                self.reopen_after_speech = false;
-                self.speaker.stop();
-                self.speaking = false;
-                if let Some(tx) = &self.ws_tx {
-                    let req_id = self.research.request_id.as_deref().unwrap_or("");
-                    let active = self.research.active_source_id.as_deref();
-                    let _ = tx.unbounded_send(protocol::encode_command(&Command::Stop, req_id, active));
-                }
-                if self.research.state.is_active() {
-                    self.research.step = "Stopping\u{2026}".into();
-                }
-                self.voice_error = None;
-                self.dice_line = Some("Stopping research\u{2026}".into());
+                self.stop_research();
                 self.recompute_visual();
             }
             Message::Copy => {
@@ -2718,5 +2725,125 @@ mod tests {
 
         assert_eq!(validation_summary_speech(ValidationStatus::Passed, "All claims verified."), "Validation status: Passed. All claims verified.");
         assert_eq!(validation_summary_speech(ValidationStatus::Pending, ""), "Validation status: Pending.");
+    }
+
+    fn test_app() -> App {
+        let now = Instant::now();
+        App {
+            orb_id: window::Id::unique(),
+            orb_pos: Point::ORIGIN,
+            area: FALLBACK_AREA,
+            panel: None,
+            panel_height: PANEL_INITIAL_H,
+            panel_focused: false,
+            user_dragging: false,
+            panel_closed_at: None,
+            hovered: false,
+            pressed: false,
+            press_origin: None,
+            cursor: Point::ORIGIN,
+            visual: OrbVisual::Idle,
+            visual_since: now,
+            t: 0.0,
+            last_save: now,
+            save_pending: false,
+            _hotkey: None,
+            hotkey_error: None,
+            backend: Supervisor::default(),
+            sidecar_sup: Supervisor::default(),
+            backend_status: ServiceStatus::Starting,
+            sidecar_status: ServiceStatus::Starting,
+            sidecar: SidecarClient { base_url: format!("http://127.0.0.1:{}", services::sidecar_port()), token: String::new() },
+            ws_tx: None,
+            ws_state: WsState::Offline("offline".into()),
+            offline_since: None,
+            research: Research::default(),
+            pre_submit: None,
+            busy_notice: false,
+            query: String::new(),
+            note: String::new(),
+            agents: default_agents(),
+            recorder: None,
+            speaker: Speaker::default(),
+            listening: false,
+            speaking: false,
+            busy: None,
+            level: 0.0,
+            bands: [0.0; 3],
+            transcript: None,
+            dice_line: None,
+            voice_error: None,
+            voice_started: false,
+            conversation_mode: false,
+            reopen_after_speech: false,
+            auto_turn: false,
+            muted: false,
+            last_spoken: None,
+            pending_ack: None,
+            suppress_next_active: false,
+            auth_required: None,
+            token: None,
+            email: None,
+            email_input: String::new(),
+            password_input: String::new(),
+            signing_in: false,
+            auth_error: None,
+            view: PanelView::Live,
+            history: Vec::new(),
+            history_loaded: false,
+            history_loading: false,
+            history_error: None,
+            viewing: None,
+            session_loading: false,
+            requested_session_id: None,
+            ram: Arc::new(Mutex::new(RamMonitor::new())),
+            ram_snapshot: None,
+            ram_busy: false,
+            export_msg: None,
+            quitting: false,
+        }
+    }
+
+    #[test]
+    fn stop_offline_sets_error_without_stopping_banner() {
+        let mut app = test_app();
+        app.research.request_id = Some("req-1".into());
+        app.research.state = ResearchState::Discovering;
+        app.research.step = "Searching".into();
+        app.speaking = true;
+        app.reopen_after_speech = true;
+
+        let _ = app.update(Message::Stop);
+
+        assert!(!app.speaking);
+        assert!(!app.reopen_after_speech);
+        assert_eq!(app.voice_error.as_deref(), Some("Backend offline."));
+        assert_eq!(app.research.step, "Searching");
+        assert_eq!(app.dice_line, None);
+    }
+
+    #[test]
+    fn start_research_preserves_pre_submit_and_restores_on_failure() {
+        let mut app = test_app();
+        app.research.request_id = Some("req-prev".into());
+        app.research.query = "old topic".into();
+        app.research.state = ResearchState::Reviewing;
+
+        // Offline failure should restore the previous active research instead of Research::default().
+        app.start_research("new topic", false);
+        assert_eq!(app.research.request_id.as_deref(), Some("req-prev"));
+        assert_eq!(app.research.query, "old topic");
+        assert_eq!(app.research.state, ResearchState::Reviewing);
+        assert_eq!(app.voice_error.as_deref(), Some("Backend offline."));
+
+        // Connected success should store the real previous session in pre_submit.
+        let (tx, _rx) = mpsc::unbounded();
+        app.ws_tx = Some(tx);
+        app.ws_state = WsState::Connected;
+        app.start_research("new topic", false);
+        assert_eq!(app.pre_submit.as_ref().and_then(|r| r.request_id.as_deref()), Some("req-prev"));
+        assert_eq!(app.pre_submit.as_ref().map(|r| r.query.as_str()), Some("old topic"));
+        assert_eq!(app.research.query, "new topic");
+        assert_eq!(app.research.state, ResearchState::Discovering);
     }
 }

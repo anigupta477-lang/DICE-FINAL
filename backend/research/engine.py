@@ -7,7 +7,6 @@ import inspect
 from collections.abc import Awaitable, Callable
 from datetime import datetime, timezone
 
-from research.browser import ResearchBrowserSession
 from research.config import ResearchConfig
 from research.discovery import discover_sources
 from research.errors import ErrorCode, ResearchEngineStageError, format_error
@@ -145,6 +144,8 @@ async def run_research(
     total = len(discovered)
 
     try:
+        from research.browser import ResearchBrowserSession
+
         async with ResearchBrowserSession(cfg) as browser_session:
             for idx, src in enumerate(discovered, start=1):
                 if cancel_event is not None and cancel_event.is_set():

@@ -128,7 +128,17 @@ async def _execute_command(
 ) -> dict[str, Any] | None:
     try:
         err: dict[str, Any] | None = None
-        if isinstance(command, SaveHighlightCommand):
+        if isinstance(command, SubmitResearchCommand):
+            _, err = await job_manager.submit_job(
+                request_id=command.payload.requestId,
+                query=command.payload.query,
+                mode=command.payload.mode,
+                websocket=websocket,
+                user_id=user_id,
+                command_id=command.payload.commandId,
+                replace_active=command.payload.replace_active,
+            )
+        elif isinstance(command, SaveHighlightCommand):
             err = await job_manager.save_highlight(
                 command.payload.requestId,
                 source_id=command.payload.source_id,
@@ -252,21 +262,10 @@ async def research_websocket(websocket: WebSocket) -> None:
             dispatched_async = False
             if isinstance(command, PingCommand):
                 await job_manager.send_to_socket(websocket, make_pong())
-            elif isinstance(command, SubmitResearchCommand):
-                _, ws_error = await job_manager.submit_job(
-                    request_id=command.payload.requestId,
-                    query=command.payload.query,
-                    mode=command.payload.mode,
-                    websocket=websocket,
-                    user_id=user.user_id,
-                    command_id=command.payload.commandId,
-                    replace_active=command.payload.replace_active,
-                )
-                if ws_error is not None:
-                    await job_manager.send_to_socket(websocket, ws_error)
             elif isinstance(
                 command,
                 (
+                    SubmitResearchCommand,
                     SaveHighlightCommand,
                     AddNoteCommand,
                     NextSourceCommand,
@@ -274,8 +273,8 @@ async def research_websocket(websocket: WebSocket) -> None:
                     StopResearchCommand,
                 ),
             ):
-                # These may await a browser round-trip; run off the receive loop so
-                # browser_result can still be read. command_lock serializes per job.
+                # These may await a browser round-trip or job reclaim; run off the receive
+                # loop so ping, stop_research, and browser_result are never blocked.
                 dispatched_async = True
                 task = asyncio.create_task(
                     _run_command(

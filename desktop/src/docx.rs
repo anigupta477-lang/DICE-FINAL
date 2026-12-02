@@ -677,7 +677,7 @@ mod tests {
                 id: "n1".into(),
                 source_id: "s1".into(),
                 highlight_id: Some("h1".into()),
-                text: "Check benchmark numbers < 10ms.\x00".into(),
+                text: "Check benchmark numbers < 10ms.\x00\x07\x1B\x7F\u{FFFE}".into(),
             }],
             citations: vec![CitationItem {
                 id: "c1".into(),
@@ -721,7 +721,9 @@ mod tests {
         assert!(doc.contains("Zero-cost abstractions &amp; memory safety&apos;s core."));
         assert!(doc.contains("Source: Primary &lt;Paper&gt; (https://example.com/a?x=1&amp;y=2)"));
         assert!(doc.contains("Check benchmark numbers &lt; 10ms."));
-        assert!(!doc.contains('\x00'));
+        for forbidden in ['\x00', '\x07', '\x1B', '\x7F', '\u{FFFE}'] {
+            assert!(!doc.contains(forbidden), "control char {forbidden:?} leaked into docx XML");
+        }
         assert!(doc.contains("Citations"));
         assert!(doc.contains("[1] Wasm Spec"));
         assert!(doc.contains("Portable binary instruction format."));

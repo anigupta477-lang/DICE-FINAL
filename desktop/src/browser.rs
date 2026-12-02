@@ -14,11 +14,13 @@ pub struct SidecarClient {
     pub token: String,
 }
 
+fn use_playwright_sidecar_val(val: Option<&str>) -> bool {
+    val.is_some_and(|v| v.eq_ignore_ascii_case("playwright"))
+}
+
 /// True only when the user explicitly opts back into the Playwright testing browser.
 pub fn use_playwright_sidecar() -> bool {
-    std::env::var("DICE_BROWSER_ENGINE")
-        .ok()
-        .is_some_and(|v| v.eq_ignore_ascii_case("playwright"))
+    use_playwright_sidecar_val(std::env::var("DICE_BROWSER_ENGINE").ok().as_deref())
 }
 
 fn validate_http_url(url: &str) -> Result<&str, (String, String)> {
@@ -72,7 +74,11 @@ pub fn read_system_clipboard() -> Option<String> {
 impl SidecarClient {
     /// Blocking; call from a worker thread. Errors are `(code, message)`.
     pub fn run(&self, action: &BrowserAction) -> Result<Value, (String, String)> {
-        if !use_playwright_sidecar() {
+        self.run_with_mode(action, use_playwright_sidecar())
+    }
+
+    fn run_with_mode(&self, action: &BrowserAction, playwright: bool) -> Result<Value, (String, String)> {
+        if !playwright {
             return match action {
                 BrowserAction::Open { url } => {
                     open_in_default_browser(url)?;
@@ -151,14 +157,32 @@ mod tests {
     fn validates_http_urls_only() {
         assert_eq!(validate_http_url("https://example.com/a").unwrap(), "https://example.com/a");
         assert_eq!(validate_http_url("http://example.org").unwrap(), "http://example.org");
-        assert_eq!(validate_http_url("javascript:alert(1)").unwrap_err().0, "URL_REJECTED");
-        assert_eq!(validate_http_url("file:///etc/passwd").unwrap_err().0, "URL_REJECTED");
+        for bad in [
+            "javascript:alert(1)",
+            "file:///etc/passwd",
+            "ftp://example.com/file",
+            "data:text/html,hi",
+            "",
+            "   ",
+        ] {
+            assert_eq!(validate_http_url(bad).unwrap_err().0, "URL_REJECTED", "expected rejection for {bad:?}");
+        }
+    }
+
+    #[test]
+    fn use_playwright_sidecar_val_matches_case_insensitively() {
+        assert!(use_playwright_sidecar_val(Some("playwright")));
+        assert!(use_playwright_sidecar_val(Some("PLAYWRIGHT")));
+        assert!(!use_playwright_sidecar_val(Some("default")));
+        assert!(!use_playwright_sidecar_val(None));
     }
 
     #[test]
     fn default_browser_close_succeeds_without_sidecar() {
         let client = SidecarClient { base_url: "http://127.0.0.1:0".into(), token: String::new() };
-        let res = client.run(&BrowserAction::Close).expect("close should be a clean no-op");
+        let res = client
+            .run_with_mode(&BrowserAction::Close, false)
+            .expect("close should be a clean no-op");
         assert_eq!(res["status"], "closed");
         assert_eq!(res["browserActive"], false);
     }

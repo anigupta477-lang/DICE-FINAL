@@ -3,9 +3,11 @@
 from __future__ import annotations
 
 import asyncio
+import time
 from pathlib import Path
 from typing import Any
 
+import jwt
 import respx
 from fastapi.testclient import TestClient
 
@@ -383,3 +385,228 @@ def test_failed_validation_keeps_research_completed_and_exposes_issues(
             assert state_payload["validationIssues"] == [
                 "Citation 'cit-1' quote is not supported by lexical evidence"
             ]
+
+
+def _make_user_token(secret: str, user_id: str) -> str:
+    return jwt.encode(
+        {
+            "sub": user_id,
+            "aud": "authenticated",
+            "exp": int(time.time()) + 3600,
+            "role": "authenticated",
+        },
+        secret,
+        algorithm="HS256",
+    )
+
+
+def test_cross_user_isolation_stop_replace_and_request_state(tmp_path: Path) -> None:
+    secret = "super-secret-hs256-key-at-least-32-bytes"
+    cfg = Settings(
+        _env_file=None,
+        dice_sessions_dir=str(tmp_path / "sessions"),
+        dice_logbook_path=str(tmp_path / "logs" / "logbook.jsonl"),
+        dice_synthesis_enabled=False,
+        dice_auth_required=True,
+        supabase_jwt_secret=secret,
+        supabase_jwt_audience="authenticated",
+    )
+    app = create_app(settings=cfg, research_engine=_FakeResearchEngine(_FakeInteractiveBrowser()))  # type: ignore[arg-type]
+    tok_a = _make_user_token(secret, "user-a")
+    tok_b = _make_user_token(secret, "user-b")
+
+    with TestClient(app) as client:
+        with (
+            client.websocket_connect("/ws/research", headers={"Authorization": f"Bearer {tok_a}"}) as ws_a,
+            client.websocket_connect("/ws/research", headers={"Authorization": f"Bearer {tok_b}"}) as ws_b,
+        ):
+            ws_a.send_json(
+                {
+                    "type": "submit_research",
+                    "payload": {"requestId": "req-user-a", "query": "User A topic"},
+                }
+            )
+            _recv_until(ws_a, "source.active_changed")
+
+            # User B cannot stop User A's job
+            ws_b.send_json({"type": "stop_research", "payload": {"requestId": "req-user-a"}})
+            stop_err = _recv_until(ws_b, "error")[-1]
+            assert stop_err["payload"]["code"] == "JOB_NOT_ACTIVE"
+
+            # User B cannot read User A's active job via request_state
+            ws_b.send_json({"type": "request_state", "payload": {"requestId": "req-user-a"}})
+            state_err = _recv_until(ws_b, "error")[-1]
+            assert state_err["payload"]["code"] == "JOB_NOT_FOUND"
+
+            # User B submitting with replaceActive=True must NOT cancel User A's active job
+            ws_b.send_json(
+                {
+                    "type": "submit_research",
+                    "payload": {
+                        "requestId": "req-user-b",
+                        "query": "User B topic",
+                        "replaceActive": True,
+                    },
+                }
+            )
+            _recv_until(ws_b, "source.active_changed")
+
+            jm = app.state.job_manager
+            job_a = jm.active_job_for("user-a")
+            job_b = jm.active_job_for("user-b")
+            assert job_a is not None and job_a.request_id == "req-user-a"
+            assert job_a.state == "reviewing"
+            assert job_b is not None and job_b.request_id == "req-user-b"
+
+            # Finish User A's job so it persists to disk, then reopen as User B and check isolation
+            for _ in range(3):
+                ws_a.send_json({"type": "skip_source", "payload": {"requestId": "req-user-a"}})
+            _recv_until(ws_a, "research.completed")
+
+        with client.websocket_connect("/ws/research", headers={"Authorization": f"Bearer {tok_b}"}) as ws_b2:
+            initial_b = ws_b2.receive_json()
+            assert initial_b["type"] == "research.state"
+            assert initial_b["payload"]["requestId"] == "req-user-b"
+
+            ws_b2.send_json({"type": "request_state", "payload": {"requestId": "req-user-a"}})
+            reopen_err = _recv_until(ws_b2, "error")[-1]
+            assert reopen_err["payload"]["code"] == "JOB_NOT_FOUND"
+
+
+def test_submit_research_does_not_block_ws_receive_loop(
+    tmp_path: Path, monkeypatch: Any
+) -> None:
+    cfg = Settings(
+        _env_file=None,
+        dice_sessions_dir=str(tmp_path / "sessions"),
+        dice_logbook_path=str(tmp_path / "logs" / "logbook.jsonl"),
+        dice_synthesis_enabled=False,
+    )
+    app = create_app(settings=cfg, research_engine=_FakeResearchEngine(_FakeInteractiveBrowser()))  # type: ignore[arg-type]
+    jm = app.state.job_manager
+
+    reclaim_started = asyncio.Event()
+    allow_reclaim = asyncio.Event()
+    real_reclaim = jm._reclaim_orphaned_job
+
+    async def slow_reclaim(user_id: str, new_request_id: str, *, replace_active: bool = False) -> None:
+        if replace_active:
+            reclaim_started.set()
+            await allow_reclaim.wait()
+        await real_reclaim(user_id, new_request_id, replace_active=replace_active)
+
+    monkeypatch.setattr(jm, "_reclaim_orphaned_job", slow_reclaim)
+
+    with TestClient(app) as client:
+        with client.websocket_connect("/ws/research") as ws:
+            ws.send_json(
+                {
+                    "type": "submit_research",
+                    "payload": {"requestId": "req-first", "query": "First"},
+                }
+            )
+            _recv_until(ws, "source.active_changed")
+
+            # Trigger slow replaceActive submit, then immediately send ping
+            ws.send_json(
+                {
+                    "type": "submit_research",
+                    "payload": {
+                        "requestId": "req-second",
+                        "query": "Second",
+                        "replaceActive": True,
+                    },
+                }
+            )
+            client.portal.call(reclaim_started.wait)
+            t0 = time.monotonic()
+            ws.send_json({"type": "ping", "payload": {}})
+            _recv_until(ws, "pong")
+            assert time.monotonic() - t0 < 1.0
+
+            allow_reclaim.set()
+            active = _recv_until(ws, "source.active_changed")[-1]
+            assert active["payload"]["requestId"] == "req-second"
+
+
+async def test_stop_job_force_terminalizes_hung_reviewing_job(tmp_path: Path) -> None:
+    from app.agents.gatekeeper.agent import GatekeeperAgent
+    from app.models.jobs import JobRecord
+    from app.orchestration.coordinator import ResearchCoordinator
+    from app.orchestration.job_manager import JobManager
+    from app.storage.session_store import SessionStore
+
+    cfg = Settings(_env_file=None, dice_sessions_dir=str(tmp_path / "sessions"))
+    store = SessionStore(tmp_path / "sessions")
+    jm = JobManager(session_store=store)
+    coord = ResearchCoordinator(
+        settings=cfg,
+        research_engine=_FakeResearchEngine(_FakeInteractiveBrowser()),  # type: ignore[arg-type]
+        gatekeeper_agent=GatekeeperAgent(cfg, None),
+        broadcast=jm.broadcast,
+        session_store=store,
+    )
+    jm.set_coordinator(coord)
+
+    # Simulate a job stuck in reviewing whose coordinator does not set done_event on stop
+    job = JobRecord(request_id="req-hung", query="q", user_id="local", state="reviewing")
+    jm._active_jobs["local"] = job
+
+    async def ignore_stop(_job: JobRecord) -> None:
+        return None
+
+    coord.handle_stop_research = ignore_stop  # type: ignore[method-assign]
+
+    async def hung_task() -> None:
+        await asyncio.sleep(30.0)
+
+    job.task = asyncio.create_task(hung_task())
+    stopped = await jm.stop_job("req-hung", user_id="local")
+    assert stopped is True
+    assert job.state == "cancelled"
+    assert job.done_event.is_set()
+    assert jm.active_job_for("local") is None
+
+
+async def test_concurrent_submits_for_same_user_are_serialized(tmp_path: Path) -> None:
+    from app.agents.gatekeeper.agent import GatekeeperAgent
+    from app.orchestration.coordinator import ResearchCoordinator
+    from app.orchestration.job_manager import JobManager
+    from app.storage.session_store import SessionStore
+
+    cfg = Settings(_env_file=None, dice_sessions_dir=str(tmp_path / "sessions"))
+    store = SessionStore(tmp_path / "sessions")
+    jm = JobManager(session_store=store)
+    coord = ResearchCoordinator(
+        settings=cfg,
+        research_engine=_FakeResearchEngine(_FakeInteractiveBrowser()),  # type: ignore[arg-type]
+        gatekeeper_agent=GatekeeperAgent(cfg, None),
+        broadcast=jm.broadcast,
+        session_store=store,
+    )
+    jm.set_coordinator(coord)
+
+    in_flight = 0
+    max_in_flight = 0
+    real_reclaim = jm._reclaim_orphaned_job
+
+    async def tracked_reclaim(user_id: str, new_request_id: str, *, replace_active: bool = False) -> None:
+        nonlocal in_flight, max_in_flight
+        in_flight += 1
+        max_in_flight = max(max_in_flight, in_flight)
+        try:
+            await asyncio.sleep(0.05)
+            await real_reclaim(user_id, new_request_id, replace_active=replace_active)
+        finally:
+            in_flight -= 1
+
+    jm._reclaim_orphaned_job = tracked_reclaim  # type: ignore[method-assign]
+
+    res1, res2 = await asyncio.gather(
+        jm.submit_job(request_id="req-race-1", query="Q1", user_id="user-x"),
+        jm.submit_job(request_id="req-race-2", query="Q2", user_id="user-x"),
+    )
+    assert max_in_flight == 1
+    statuses = sorted([res1[0], res2[0]])
+    assert statuses == ["accepted", "rejected_busy"]
+    await jm.shutdown()

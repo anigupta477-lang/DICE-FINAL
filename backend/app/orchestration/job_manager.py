@@ -64,6 +64,7 @@ class JobManager:
         remote_browser_timeout_seconds: float = 30.0,
     ) -> None:
         self._lock = asyncio.Lock()
+        self._user_submit_locks: dict[str, asyncio.Lock] = {}
         self._user_connections: dict[str, set[WebSocket]] = {}
         self._socket_users: dict[WebSocket, str] = {}
         self._active_jobs: dict[str, JobRecord] = {}
@@ -319,15 +320,17 @@ class JobManager:
             return ("duplicate_command", None)
 
         try:
-            return await self._submit_job_claimed(
-                request_id=request_id,
-                query=query,
-                mode=mode,
-                websocket=websocket,
-                user_id=user_id,
-                command_id=command_id,
-                replace_active=replace_active,
-            )
+            submit_lock = self._user_submit_locks.setdefault(user_id, asyncio.Lock())
+            async with submit_lock:
+                return await self._submit_job_claimed(
+                    request_id=request_id,
+                    query=query,
+                    mode=mode,
+                    websocket=websocket,
+                    user_id=user_id,
+                    command_id=command_id,
+                    replace_active=replace_active,
+                )
         finally:
             self._release_command(user_id, command_id)
 
@@ -690,13 +693,17 @@ class JobManager:
             else:
                 if self._coordinator is not None:
                     await self._coordinator.handle_stop_research(job)
-                if job.state == "discovering" and not job.done_event.is_set():
+                if (
+                    job.state in ("discovering", "awaiting_review", "reviewing")
+                    and not job.done_event.is_set()
+                    and not job.command_lock.locked()
+                ):
                     try:
                         await asyncio.wait_for(job.done_event.wait(), timeout=1.5)
                     except asyncio.TimeoutError:
                         logger.warning(
-                            "Discovering job did not stop within timeout; cancelling task",
-                            extra={"request_id": job.request_id},
+                            "Active job did not stop within timeout; cancelling task",
+                            extra={"request_id": job.request_id, "state": job.state},
                         )
                         job.task.cancel()
                         await asyncio.gather(job.task, return_exceptions=True)
